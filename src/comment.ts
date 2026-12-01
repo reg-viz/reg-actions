@@ -15,7 +15,7 @@ export type CreateCommentWithTargetInput = {
   date: string;
   customReportPage: string | null;
   disableBranch: boolean;
-  commentReportFormat: 'raw' | 'summarized';
+  commentReportFormat: 'raw' | 'summarized' | 'table';
   artifactId?: number;
 };
 
@@ -39,6 +39,37 @@ const badge = (result: CompareOutput) => {
     return '![new items](https://img.shields.io/badge/%E2%9C%94%20reg-new%20items-green)';
   }
   return '![success](https://img.shields.io/badge/%E2%9C%94%20reg-passed-green)';
+};
+
+const itemsTable = ({ result, baseUrl }: { result: CompareOutput; baseUrl: string }): string => {
+  const image = (alt: string, dir: string, filename: string) => `![${alt}](${baseUrl}${dir}/${filename}?raw=true)`;
+  const rows = [
+    ...result.failedItems.map(item => {
+      const base = basename(item);
+      const filename = encodeURIComponent(base);
+      const diffName = encodeURIComponent(`${parse(base).name}.webp`);
+      return `| \`${base}\` | ${image('Expected', 'expected', filename)} | ${image('Actual', 'actual', filename)} | ${image(
+        'Difference',
+        'diff',
+        diffName,
+      )} |`;
+    }),
+    ...result.newItems.map(item => {
+      const base = basename(item);
+      return `| \`${base}\` |  | ${image('NewItem', 'actual', encodeURIComponent(base))} |  |`;
+    }),
+    ...result.deletedItems.map(item => {
+      const base = basename(item);
+      return `| \`${base}\` | ${image('DeleteItem', 'expected', encodeURIComponent(base))} |  |  |`;
+    }),
+  ];
+  return `   
+### 📝 Report
+
+| name | before | after | diff |
+|--|--|--|--|
+${rows.join('\n')}
+`;
 };
 
 const createBaseUrl = ({
@@ -205,7 +236,9 @@ export const createCommentWithTarget = ({
     (result.failedItems.length === 0 && result.newItems.length === 0 && result.deletedItems.length === 0) ||
     disableBranch
       ? ''
-      : `   
+      : commentReportFormat === 'table'
+        ? itemsTable({ result, baseUrl })
+        : `   
 <details>
 <summary>📝 Report</summary>
 ${differences({ result, baseUrl, commentReportFormat })}

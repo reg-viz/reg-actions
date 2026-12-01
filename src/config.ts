@@ -16,7 +16,7 @@ export interface Config {
   disableBranch: boolean;
   customReportPage: string | null;
   reportFilePath: string | null;
-  commentReportFormat: 'raw' | 'summarized';
+  commentReportFormat: 'raw' | 'summarized' | 'table';
   outdatedCommentAction: 'none' | 'minimize' | 'update';
   retentionDays: number;
   commentMode: 'always' | 'changes' | 'never';
@@ -91,9 +91,9 @@ const validateReportFilePath = (path: string | undefined) => {
   }
 };
 
-function validateCommentReportFormat(format: string): asserts format is 'raw' | 'summarized' {
-  if (format !== 'raw' && format !== 'summarized') {
-    throw new Error(`'comment-report-format' input must be 'raw' or 'summarized' but got '${format}'`);
+function validateCommentReportFormat(format: string): asserts format is 'raw' | 'summarized' | 'table' {
+  if (format !== 'raw' && format !== 'summarized' && format !== 'table') {
+    throw new Error(`'comment-report-format' input must be 'raw', 'summarized' or 'table' but got '${format}'`);
   }
 }
 

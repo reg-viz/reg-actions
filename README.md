@@ -170,7 +170,7 @@ The option to disable push to a branch. When set to true, the `branch` option is
 - Type: String
 - Default: `"raw"`
 
-The option how to render changed file in comment. This action will change PR and workflow summary report format. Available options are `raw` and `summarized`. `raw` will render report comment with expanded results. `summarized` will render report comment using `<details>` tag to summarize by changed files.
+The option how to render changed file in comment. This action will change PR and workflow summary report format. Available options are `raw`, `summarized` and `table`. `raw` will render report comment with expanded results. `summarized` will render report comment using `<details>` tag to summarize by changed files. `table` will render one expanded table with a row per changed, new and deleted file and `before`, `after` and `diff` columns side by side.
 
 #### `outdated-comment-action` (Optional)
 
