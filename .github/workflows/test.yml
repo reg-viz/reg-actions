@@ -8,7 +8,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Sakimori needs sudo -E to forward its eBPF object path.
+    runs-on: ubuntu-24.04
     steps:
       # Job-scoped sakimori (v0.34+). Starts an eBPF daemon attached
       # to the runner-worker's cgroup BEFORE checkout, so every
