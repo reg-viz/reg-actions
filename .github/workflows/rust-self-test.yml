@@ -1,14 +1,5 @@
 name: rust-self-test
 
-# Build the Rust binary in this PR/branch and run reg-actions against the repo's
-# own `images/` directory. This is the equivalent of the existing JS-based
-# `test.yml` (`uses: ./dist`) but for the Rust pipeline — it exercises the full
-# action.yml-less code path: config → event → compare (wasmtime + reg.wasm) →
-# Artifact v4 upload → PR comment.
-#
-# Designed to run on Linux x86_64 first; expand the matrix once the linux build
-# stabilises in CI.
-
 on:
   pull_request:
   push:
@@ -17,12 +8,15 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write   # comment + minimize
   actions: read          # workflow runs / artifacts
 
 jobs:
   self-test:
     runs-on: ubuntu-latest
+    env:
+      INPUT_ARTIFACT_NAME: reg-actions-baseline-${{ github.run_attempt }}
+      INPUT_DISABLE_BRANCH: 'true'
+      INPUT_COMMENT_MODE: never
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
@@ -42,25 +36,61 @@ jobs:
       - name: Build reg-actions binary
         run: cargo build --release --bin reg-actions
 
-      - name: Run reg-actions against images/
+      - name: Prepare baseline images
+        id: baseline
         env:
           INPUT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_IMAGE_DIRECTORY_PATH: ./images
-          INPUT_DISABLE_BRANCH: 'true'
-          INPUT_REPORT_FILE_PATH: ./report.html
-          # Avoid noisy comments while we are still validating.
-          INPUT_COMMENT_MODE: changes
-          RUST_LOG: info,reg_actions=debug
+        shell: bash
         run: |
           set -euo pipefail
-          ./target/release/reg-actions
+          printf '{}\n' > "$RUNNER_TEMP/baseline-event.json"
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/baseline-event.json" \
+            ./target/release/reg-actions prepare "$RUNNER_TEMP/baseline-state.json"
 
-      - name: Upload report.html
+      - name: Upload baseline artifact
+        id: upload-baseline
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.baseline.outputs.artifact-name }}
+          path: __reg__
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Compare against the uploaded artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_IMAGE_DIRECTORY_PATH: ${{ runner.temp }}/candidate-images
+          BASELINE_ARTIFACT_ID: ${{ steps.upload-baseline.outputs.artifact-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BASELINE_ARTIFACT_ID"
+          ./target/release/reg-actions finish "$RUNNER_TEMP/baseline-state.json" "$BASELINE_ARTIFACT_ID"
+
+          target=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .head_sha)
+          jq -n --arg sha "$target" \
+            '{number: 1, pull_request: {number: 1, head: {sha: $sha}, base: {sha: $sha}}}' \
+            > "$RUNNER_TEMP/candidate-event.json"
+          mkdir -p "$INPUT_IMAGE_DIRECTORY_PATH"
+          cp images/sample.png "$INPUT_IMAGE_DIRECTORY_PATH/sample.png"
+          cp images/sample.png "$INPUT_IMAGE_DIRECTORY_PATH/added.png"
+
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/candidate-event.json" GITHUB_RUN_ID=0 INPUT_TARGET_HASH="$target" \
+            ./target/release/reg-actions prepare "$RUNNER_TEMP/candidate-state.json"
+          cmp images/sample.png __reg__/2_expected/sample.png
+          jq -e '
+            (.passedItems | map(split("/") | last) == ["sample.png"])
+            and (.newItems | map(split("/") | last) == ["added.png"])
+          ' __reg__/reg.json
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/candidate-event.json" GITHUB_RUN_ID=0 \
+            ./target/release/reg-actions finish "$RUNNER_TEMP/candidate-state.json"
+
+      - name: Upload comparison report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: reg-actions-self-test-report
-          path: |
-            report.html
-            __reg__
+          name: reg-actions-self-test-report-${{ github.run_attempt }}
+          path: __reg__
           if-no-files-found: warn

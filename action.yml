@@ -6,7 +6,7 @@ branding:
   color: 'red'
 inputs:
   github-token:
-    description: 'GitHub API access token. Used to upload test report and add comments to pull requests.'
+    description: 'GitHub API access token for finding baseline artifacts and managing pull request comments.'
     required: true
   image-directory-path:
     description: "Path to images directory. Images stored here are compared with the expected images from the last upload."
@@ -122,7 +122,8 @@ runs:
         chmod +x "reg-actions${ext}"
         echo "REG_ACTIONS_BIN=$workdir/reg-actions${ext}" >> "$GITHUB_ENV"
 
-    - name: Run reg-actions
+    - name: Compare images
+      id: compare
       shell: bash
       env:
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -144,4 +145,27 @@ runs:
         RUST_LOG: ${{ env.RUST_LOG || 'info,reg_actions=debug' }}
       run: |
         set -euo pipefail
-        "$REG_ACTIONS_BIN"
+        state="$(mktemp "${RUNNER_TEMP}/reg-actions-state.XXXXXXXX")"
+        echo "state=$state" >> "$GITHUB_OUTPUT"
+        "$REG_ACTIONS_BIN" prepare "$state"
+
+    - name: Upload comparison artifact
+      id: upload
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.compare.outputs.artifact-name }}
+        path: ${{ github.workspace }}/__reg__
+        include-hidden-files: true
+        if-no-files-found: error
+
+    - name: Publish pull request report
+      if: ${{ !cancelled() && steps.compare.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        STATE: ${{ steps.compare.outputs.state }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+      run: |
+        set -euo pipefail
+        trap 'rm -f -- "$STATE"' EXIT
+        "$REG_ACTIONS_BIN" finish "$STATE" "$ARTIFACT_ID"

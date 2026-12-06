@@ -18,14 +18,11 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 octocrab = { version = "0.43", default-features = false, features = ["rustls", "default-client"] }
 wasmtime = { version = "26", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "threads"] }
 wasmtime-wasi = "26"
 wasmtime-wasi-threads = "26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
-hex = "0.4"
 anyhow = "1"
 thiserror = "1"
 tracing = "0.1"

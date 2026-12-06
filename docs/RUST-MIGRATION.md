@@ -30,7 +30,7 @@ now via [`wasmtime`](https://wasmtime.dev/) embedded into the Rust binary.
 │  2. curl reg-actions-${target}.tar.gz from Releases │
 │  3. SHA256 verify against checksums.txt             │
 │  4. (optional) cosign verify-blob                   │
-│  5. exec ./reg-actions                              │
+│  5. compare, upload artifact, publish PR report     │
 └─────────────────────┬───────────────────────────────┘
                       │
 ┌─────────────────────▼───────────────────────────────┐
@@ -38,8 +38,7 @@ now via [`wasmtime`](https://wasmtime.dev/) embedded into the Rust binary.
 │  ├─ config.rs    13 INPUT_* env-var parser          │
 │  ├─ event.rs     $GITHUB_EVENT_PATH JSON parser     │
 │  ├─ run.rs       merge-base → workflow run search   │
-│  ├─ client.rs    octocrab REST/GraphQL +            │
-│  │               Artifact v4 (Twirl JSON over HTTP) │
+│  ├─ client.rs    GitHub REST/GraphQL API            │
 │  ├─ git.rs       std::process git CLI wrapper       │
 │  ├─ push.rs      orphan branch + retention          │
 │  ├─ comment.rs   Markdown PR comment (pure)         │
@@ -133,7 +132,8 @@ Notes:
 
 - [x] Phase 0 — wasm protocol reverse-engineering, octocrab survey
 - [x] Phase 1 — config / event / repository / logger / paths
-- [x] Phase 2 — REST/GraphQL client (octocrab) + Artifact v4 (`reqwest` + Twirl JSON)
+- [x] Phase 2 — REST/GraphQL client and artifact download via Octocrab.
+  The composite action uploads comparisons with `actions/upload-artifact`.
 - [x] Phase 3 — wasmtime + wasi-threads + `reg.wasm` integration; e2e tests pass
 - [x] Phase 4 — git CLI wrapper + push to artifact branch + retention policy
 - [x] Phase 5 — Markdown comment generation + service orchestration
