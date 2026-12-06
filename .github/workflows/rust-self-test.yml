@@ -1,0 +1,120 @@
+name: rust-self-test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: read          # workflow runs / artifacts
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    env:
+      INPUT_ARTIFACT_NAME: reg-actions-baseline-${{ github.run_attempt }}
+      INPUT_DISABLE_BRANCH: 'true'
+      INPUT_COMMENT_MODE: never
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-self-test
+
+      - name: Build reg-actions binary
+        run: cargo build --release --bin reg-actions
+
+      - name: Prepare baseline images
+        id: baseline
+        env:
+          INPUT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_IMAGE_DIRECTORY_PATH: ./images
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '{}\n' > "$RUNNER_TEMP/baseline-event.json"
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/baseline-event.json" \
+            ./target/release/reg-actions prepare "$RUNNER_TEMP/baseline-state.json"
+
+      - name: Upload baseline artifact
+        id: upload-baseline
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.baseline.outputs.artifact-name }}
+          path: __reg__
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Compare against the uploaded artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_IMAGE_DIRECTORY_PATH: ${{ runner.temp }}/candidate-images
+          BASELINE_ARTIFACT_ID: ${{ steps.upload-baseline.outputs.artifact-id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BASELINE_ARTIFACT_ID"
+          ./target/release/reg-actions finish "$RUNNER_TEMP/baseline-state.json" "$BASELINE_ARTIFACT_ID"
+
+          target=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .head_sha)
+          jq -n --arg sha "$target" \
+            '{number: 1, pull_request: {number: 1, head: {sha: $sha}, base: {sha: $sha}}}' \
+            > "$RUNNER_TEMP/candidate-event.json"
+          mkdir -p "$INPUT_IMAGE_DIRECTORY_PATH"
+          cp images/sample.png "$INPUT_IMAGE_DIRECTORY_PATH/sample.png"
+          cp images/sample.png "$INPUT_IMAGE_DIRECTORY_PATH/added.png"
+
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/candidate-event.json" GITHUB_RUN_ID=0 INPUT_TARGET_HASH="$target" \
+            ./target/release/reg-actions prepare "$RUNNER_TEMP/candidate-state.json"
+          cmp images/sample.png __reg__/2_expected/sample.png
+          jq -e '
+            (.passedItems | map(split("/") | last) == ["sample.png"])
+            and (.newItems | map(split("/") | last) == ["added.png"])
+          ' __reg__/reg.json
+          GITHUB_EVENT_PATH="$RUNNER_TEMP/candidate-event.json" GITHUB_RUN_ID=0 \
+            ./target/release/reg-actions finish "$RUNNER_TEMP/candidate-state.json"
+
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reg-actions-self-test-report-${{ github.run_attempt }}
+          path: __reg__
+          if-no-files-found: warn
+
+      - name: Prepare local composite with the built binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .rust-self-test-action
+          ruby -ryaml -e '
+            metadata = YAML.load_file("action.yml")
+            steps = metadata.fetch("runs").fetch("steps")
+            metadata["runs"]["steps"] = steps.drop_while { |step| step["id"] != "compare" }
+            abort "comparison step missing" if metadata["runs"]["steps"].empty?
+            File.write(".rust-self-test-action/action.yml", YAML.dump(metadata))
+          '
+          printf 'REG_ACTIONS_BIN=%s\n' "$GITHUB_WORKSPACE/target/release/reg-actions" >> "$GITHUB_ENV"
+
+      - name: Continue when an artifact name already exists
+        uses: ./.rust-self-test-action
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          image-directory-path: ./images
+          target-hash: ${{ github.event.pull_request.head.sha || github.sha }}
+          artifact-name: ${{ steps.baseline.outputs.artifact-name }}
+          disable-branch: true
+          comment-mode: never

@@ -1,0 +1,202 @@
+name: "reg-actions"
+author: "bokuweb"
+description: 'A visual regression test tool for github actions (Rust).'
+branding:
+  icon: 'aperture'
+  color: 'red'
+inputs:
+  github-token:
+    description: 'GitHub API access token for finding baseline artifacts and managing pull request comments.'
+    required: true
+  image-directory-path:
+    description: "Path to images directory. Images stored here are compared with the expected images from the last upload."
+    required: true
+  enable-antialias:
+    description: "Enable antialias. Default false."
+    required: false
+  matching-threshold:
+    description: "Matching threshold (0-1). Smaller values make comparison more sensitive. Default 0."
+    required: false
+  threshold-rate:
+    description: "Rate threshold for change detection. Applied after matching-threshold. Default 0."
+    required: false
+  threshold-pixel:
+    description: "Pixel threshold. Takes precedence over threshold-rate. Default 0."
+    required: false
+  target-hash:
+    description: "The commit hash to compare against."
+    required: false
+  artifact-name:
+    description: "Workflow artifact name. Default `reg`."
+    required: false
+  branch:
+    description: "Branch name that manages images. Default `reg_actions`."
+    required: false
+  disable-branch:
+    description: "Disable push to branch. Images won't appear in comments."
+    required: false
+  custom-report-page:
+    description: "Custom report page URL."
+    required: false
+  report-file-path:
+    description: "Output path for the local HTML report. An existing directory receives report.html."
+    required: false
+  comment-report-format:
+    description: "How to render changed file in comment. `raw` (default) or `summarized`."
+    required: false
+  outdated-comment-action:
+    description: "Outdated comment handling: `none` (default), `minimize`, or `update`."
+    required: false
+  comment-mode:
+    description: "When to post PR comments: `always` (default), `changes`, or `never`."
+    required: false
+  retention-days:
+    description: "Image retention duration in days. Default 30."
+    required: false
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve runner target
+      id: target
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$(uname -s)" in
+          Linux)   os=unknown-linux-gnu ;;
+          Darwin)  os=apple-darwin ;;
+          MINGW*|MSYS*|CYGWIN*) os=pc-windows-msvc ;;
+          *) echo "::error::Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+        esac
+        case "$(uname -m)" in
+          x86_64|amd64)         arch=x86_64 ;;
+          arm64|aarch64)        arch=aarch64 ;;
+          *) echo "::error::Unsupported arch: $(uname -m)" >&2; exit 1 ;;
+        esac
+        echo "target=${arch}-${os}" >> "$GITHUB_OUTPUT"
+        echo "ext=$([[ $os == pc-windows-msvc ]] && echo .exe || echo)" >> "$GITHUB_OUTPUT"
+
+    - name: Download reg-actions binary
+      shell: bash
+      env:
+        # Pin to the same version the action was checked out at.
+        # `github.action_ref` is set automatically when invoked as `uses: reg-viz/reg-actions@vX`.
+        REG_ACTIONS_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        ver="${REG_ACTIONS_REF:-main}"
+        if [[ "$ver" =~ ^[0-9a-fA-F]{40}$ || "$ver" =~ ^v[0-9]+$ ]]; then
+          # Read the full version from the same checkout as the action metadata.
+          if [[ ! -f "$GITHUB_ACTION_PATH/release-version.txt" ]]; then
+            echo "::error::This action ref does not declare a stable release."
+            exit 1
+          fi
+          ver="$(cat "$GITHUB_ACTION_PATH/release-version.txt")"
+          if [[ ! "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The declared release version is invalid."
+            exit 1
+          fi
+        fi
+        target='${{ steps.target.outputs.target }}'
+        ext='${{ steps.target.outputs.ext }}'
+        base="https://github.com/reg-viz/reg-actions/releases/download/${ver}"
+        archive="reg-actions-${target}.tar.gz"
+        url="${base}/${archive}"
+        sums="${base}/checksums.txt"
+        workdir="$RUNNER_TEMP/reg-actions-bin"
+        mkdir -p "$workdir"
+        cd "$workdir"
+        echo "Downloading ${url}"
+        # The checksum manifest lists each archive by its canonical name.
+        curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$archive"
+        curl --proto '=https' --tlsv1.2 -fsSL "$sums" -o checksums.txt
+        # SHA256 verification (always)
+        expected="$(awk -v name="$archive" '$2 == name { print $1 }' checksums.txt)"
+        if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::No valid SHA-256 checksum for $archive."
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "$archive" | awk '{print $1}')"
+        elif command -v shasum >/dev/null 2>&1; then
+          actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+        else
+          actual="$(REG_ACTIONS_ARCHIVE="$archive" powershell.exe -NoProfile -NonInteractive \
+            -Command '(Get-FileHash -Algorithm SHA256 -LiteralPath $env:REG_ACTIONS_ARCHIVE).Hash.ToLowerInvariant()' | tr -d '\r')"
+        fi
+        if [[ "$actual" != "$expected" ]]; then
+          echo "::error::SHA-256 checksum mismatch for $archive."
+          exit 1
+        fi
+        # Optional cosign keyless signature verification.
+        # If cosign is on PATH, attempt to verify checksums.txt against the
+        # release workflow's OIDC identity. Failures here are fatal — once
+        # cosign is installed in the user's runner, signature verification is
+        # required.
+        if command -v cosign >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -fsSL -o checksums.txt.sig "${base}/checksums.txt.sig"
+          curl --proto '=https' --tlsv1.2 -fsSL -o checksums.txt.pem "${base}/checksums.txt.pem"
+          cosign verify-blob \
+            --signature checksums.txt.sig \
+            --certificate checksums.txt.pem \
+            --certificate-identity-regexp 'https://github\.com/reg-viz/reg-actions/\.github/workflows/release\.yml@.*' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            checksums.txt
+        else
+          echo '::notice::cosign not found on PATH; skipping signature verification (sha256 still verified). Install sigstore/cosign-installer in your workflow to enable.'
+        fi
+        tar xzf "$archive"
+        chmod +x "reg-actions${ext}"
+        echo "REG_ACTIONS_BIN=$workdir/reg-actions${ext}" >> "$GITHUB_ENV"
+
+    - name: Compare images
+      id: compare
+      shell: bash
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_IMAGE_DIRECTORY_PATH: ${{ inputs.image-directory-path }}
+        INPUT_ENABLE_ANTIALIAS: ${{ inputs.enable-antialias }}
+        INPUT_MATCHING_THRESHOLD: ${{ inputs.matching-threshold }}
+        INPUT_THRESHOLD_RATE: ${{ inputs.threshold-rate }}
+        INPUT_THRESHOLD_PIXEL: ${{ inputs.threshold-pixel }}
+        INPUT_TARGET_HASH: ${{ inputs.target-hash }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_BRANCH: ${{ inputs.branch }}
+        INPUT_DISABLE_BRANCH: ${{ inputs.disable-branch }}
+        INPUT_CUSTOM_REPORT_PAGE: ${{ inputs.custom-report-page }}
+        INPUT_REPORT_FILE_PATH: ${{ inputs.report-file-path }}
+        INPUT_COMMENT_REPORT_FORMAT: ${{ inputs.comment-report-format }}
+        INPUT_OUTDATED_COMMENT_ACTION: ${{ inputs.outdated-comment-action }}
+        INPUT_COMMENT_MODE: ${{ inputs.comment-mode }}
+        INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
+        RUST_LOG: ${{ env.RUST_LOG || 'info,reg_actions=debug' }}
+      run: |
+        set -euo pipefail
+        state="$(mktemp "${RUNNER_TEMP}/reg-actions-state.XXXXXXXX")"
+        echo "state=$state" >> "$GITHUB_OUTPUT"
+        "$REG_ACTIONS_BIN" prepare "$state"
+
+    - name: Upload comparison artifact
+      id: upload
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.compare.outputs.artifact-name }}
+        path: ${{ github.workspace }}/__reg__
+        include-hidden-files: true
+        if-no-files-found: error
+
+    - name: Publish pull request report
+      if: ${{ !cancelled() && steps.compare.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        STATE: ${{ steps.compare.outputs.state }}
+        ARTIFACT_ID: ${{ steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id || '' }}
+        UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+      run: |
+        set -euo pipefail
+        trap 'rm -f -- "$STATE"' EXIT
+        if [[ "$UPLOAD_OUTCOME" == failure ]]; then
+          echo "::warning::Could not upload the comparison artifact. Continuing without an artifact link."
+        fi
+        "$REG_ACTIONS_BIN" finish "$STATE" "$ARTIFACT_ID"
