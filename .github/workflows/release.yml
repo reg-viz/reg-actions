@@ -41,10 +41,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Build with Ubuntu 22.04's glibc to support older Linux runners.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             cross: true
           - target: x86_64-apple-darwin
             os: macos-15-intel

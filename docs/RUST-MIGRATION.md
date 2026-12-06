@@ -31,6 +31,8 @@ Targets (matrix in [`.github/workflows/release.yml`](../.github/workflows/releas
 - `aarch64-apple-darwin`
 - `x86_64-pc-windows-msvc`
 
+Linux binaries require glibc 2.35 or newer (Ubuntu 22.04 or newer).
+
 Each release publishes:
 
 - `reg-actions-${target}.tar.gz` (containing the binary)
