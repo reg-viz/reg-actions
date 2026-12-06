@@ -6,8 +6,9 @@
 
 ---
 
-> [!WARNING]  
-> v1 and v2 are deprecated. Please use v3.
+> [!NOTE]
+> v4 runs a native Rust binary distributed through signed GitHub releases.
+> See [Rust migration](./docs/RUST-MIGRATION.md) for supported platforms and release details.
 
 [![GitHub Actions Status](https://github.com/bokuweb/reg-actions/workflows/CI/badge.svg)](https://github.com/bokuweb/reg-actions/actions)
 
@@ -59,12 +60,17 @@ name: CI
 
 on: [push, pull_request]
 
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: reg-viz/reg-actions@v3
+      - uses: reg-viz/reg-actions@v4
         with:
           github-token: "${{ secrets.GITHUB_TOKEN }}"
           image-directory-path: "./images"
@@ -72,7 +78,7 @@ jobs:
 
 ### Action inputs
 
-Input definitions are written in [action.yml](https://github.com/reg-viz/reg-actions/blob/main/dist/action.yml).
+Input definitions are written in [action.yml](./action.yml).
 
 #### `github-token` (Required)
 
@@ -201,6 +207,7 @@ This option allows you to specify the duration for which images are stored in th
 
 ## Limitation
 
+- WebP supports images up to 16,383 pixels on each side. If a matched image pair exceeds that limit, v4 writes PNG diff images for that run.
 - If the `artifact` is deleted, the report will also be deleted, see [`Artifact and log retention policy`](https://docs.github.com/en/actions/learn-github-actions/usage-limits-billing-and-administration#artifact-and-log-retention-policy) for the retention period of the `artifact`.
 
 ## Troubleshooting
