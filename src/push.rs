@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::compare::CompareOutput;
 use crate::constants::{ACTUAL_DIR_NAME, DIFF_DIR_NAME, EXPECTED_DIR_NAME};
 use crate::git;
+use crate::helper::diff_image_path;
 use crate::path::workspace;
 
 #[derive(Debug)]
@@ -110,13 +111,13 @@ pub async fn push_images(input: PushImagesInput<'_>) -> Result<()> {
             if parts.len() != 3 {
                 continue;
             }
-            let Ok(parsed) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+            let Ok(parsed) = time::Date::parse(
+                date_str,
+                time::macros::format_description!("[year]-[month]-[day]"),
+            ) else {
                 continue;
             };
-            let target = parsed
-                .and_hms_opt(0, 0, 0)
-                .map(|d| d.and_utc().timestamp())
-                .unwrap_or(0) as u64;
+            let target = parsed.midnight().assume_utc().unix_timestamp() as u64;
             if now.as_secs().saturating_sub(target) > retention.as_secs() {
                 tracing::info!(dir = name, "deleting expired dir");
                 if let Err(e) = fs::remove_dir_all(&p) {
@@ -129,7 +130,7 @@ pub async fn push_images(input: PushImagesInput<'_>) -> Result<()> {
     let dest_dir = repo_temp.join(input.target_dir);
     fs::create_dir_all(&dest_dir).context("mkdir dest_dir")?;
 
-    copy_images(input.result, &dest_dir)?;
+    copy_images(input.result, &workspace(), &dest_dir)?;
 
     git::add_all(&repo_temp)?;
     git::commit(
@@ -191,9 +192,7 @@ fn wipe_dir(dir: &Path, keep: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn copy_images(result: &CompareOutput, dest_root: &Path) -> Result<()> {
-    let ws = workspace();
-
+fn copy_images(result: &CompareOutput, ws: &Path, dest_root: &Path) -> Result<()> {
     if !result.deleted_items.is_empty() {
         let dest = dest_root.join("expected");
         fs::create_dir_all(&dest).ok();
@@ -218,10 +217,11 @@ fn copy_images(result: &CompareOutput, dest_root: &Path) -> Result<()> {
         fs::create_dir_all(&exp_dest).ok();
         fs::create_dir_all(&act_dest).ok();
         for item in &result.failed_items {
-            let webp = item_to_webp(item);
+            let diff_path = diff_image_path(item, &result.diff_items);
+            let diff_name = diff_path.file_name().unwrap_or(diff_path.as_os_str());
             copy_with_parents(
-                &ws.join(DIFF_DIR_NAME).join(&webp),
-                &diff_dest.join(file_name(&webp)),
+                &ws.join(DIFF_DIR_NAME).join(&diff_path),
+                &diff_dest.join(diff_name),
             )?;
             copy_with_parents(
                 &ws.join(EXPECTED_DIR_NAME).join(item),
@@ -243,23 +243,6 @@ fn file_name(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
-fn item_to_webp(p: &str) -> String {
-    let path = Path::new(p);
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parent = path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if parent.is_empty() {
-        format!("{stem}.webp")
-    } else {
-        format!("{parent}/{stem}.webp")
-    }
-}
-
 fn copy_with_parents(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).ok();
@@ -270,4 +253,38 @@ fn copy_with_parents(src: &Path, dst: &Path) -> Result<()> {
     }
     fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_reported_png_diffs_and_existing_webp_diffs() {
+        let root = make_tmp_dir().unwrap();
+        let ws = root.join("workspace");
+        let dest = root.join("published");
+        let diff_dir = ws.join(DIFF_DIR_NAME).join("nested");
+        fs::create_dir_all(&diff_dir).unwrap();
+        fs::write(diff_dir.join("tall.png"), b"generated PNG").unwrap();
+        fs::write(diff_dir.join("legacy.webp"), b"generated WebP").unwrap();
+        let result = CompareOutput {
+            failed_items: vec!["nested/tall.jpg".into(), "nested/legacy.png".into()],
+            diff_items: vec!["nested/tall.png".into()],
+            ..Default::default()
+        };
+
+        copy_images(&result, &ws, &dest).unwrap();
+
+        assert_eq!(
+            fs::read(dest.join("diff/tall.png")).unwrap(),
+            b"generated PNG"
+        );
+        assert_eq!(
+            fs::read(dest.join("diff/legacy.webp")).unwrap(),
+            b"generated WebP"
+        );
+        assert!(!dest.join("diff/tall.webp").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

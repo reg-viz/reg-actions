@@ -3,23 +3,24 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::constants::ARTIFACT_NAME;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommentReportFormat {
     Raw,
     Summarized,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutdatedCommentAction {
     None,
     Minimize,
     Update,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommentMode {
     Always,
     Changes,
@@ -93,10 +94,14 @@ static URL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^(?:https?://)[\w.-]+(?:\.[\w.-]+)+[\w\-._~:/?#\[\]@!$&'()*+,;=.]+$").unwrap()
 });
 
+pub fn github_token_from_env() -> Result<String> {
+    get_input("github-token")
+        .ok_or_else(|| anyhow!("'github-token' is not set. Please give API token."))
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let github_token = get_input("github-token")
-            .ok_or_else(|| anyhow!("'github-token' is not set. Please give API token."))?;
+        let github_token = github_token_from_env()?;
 
         let image_directory_path = get_input("image-directory-path").ok_or_else(|| {
             anyhow!("'image-directory-path' is not set. Please specify path to image directory.")
@@ -131,6 +136,9 @@ impl Config {
         }
 
         let artifact_name = get_input("artifact-name").unwrap_or_else(|| ARTIFACT_NAME.to_string());
+        if artifact_name.contains(['\r', '\n']) {
+            bail!("'artifact-name' input must be a single line");
+        }
         let branch = get_input("branch").unwrap_or_else(|| "reg_actions".to_string());
 
         let custom_report_page = get_input("custom-report-page");
