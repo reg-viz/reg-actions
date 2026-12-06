@@ -2,9 +2,15 @@ name: CI
 
 on: [push, pull_request]
 
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Sakimori needs sudo -E to forward its eBPF object path.
+    runs-on: ubuntu-24.04
     steps:
       # Job-scoped sakimori (v0.34+). See test.yml for the full
       # rationale. Earlier we used the one-step form which only

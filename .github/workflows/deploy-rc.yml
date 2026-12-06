@@ -6,9 +6,13 @@ on:
     branches:
       - develop
 
+permissions:
+  contents: write
+
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    # Sakimori needs sudo -E to forward its eBPF object path.
+    runs-on: ubuntu-24.04
     name: Deploy
     steps:
       - uses: actions/checkout@v3
