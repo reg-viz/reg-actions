@@ -26,7 +26,7 @@ A composite action plus prebuilt binaries per the dprint / taplo-cli pattern.
 Targets (matrix in [`.github/workflows/release.yml`](../.github/workflows/release.yml)):
 
 - `x86_64-unknown-linux-gnu`
-- `aarch64-unknown-linux-gnu` (via `cross`)
+- `aarch64-unknown-linux-gnu` (cross-compiled via GCC)
 - `x86_64-apple-darwin`
 - `aarch64-apple-darwin`
 - `x86_64-pc-windows-msvc`
@@ -72,13 +72,8 @@ Try the Rust port without disturbing existing `@rc` users:
     image-directory-path: ./screenshots
 ```
 
-Notes:
-- Marked as a GitHub *prerelease* so it never appears as "Latest".
-- Tag is force-replaced (delete + recreate) on every `develop` push, so
-  pinning a SHA via Dependabot/Renovate is recommended for production
-  consumers — `@rc-rust` is for try-it-out and dogfooding only.
-- Once Phase 7 cutover lands, the regular `@rc` channel will switch to
-  the Rust binary and `@rc-rust` will be retired.
+The preview is a GitHub prerelease. Use `@v4` for the stable Rust release or
+pin a full release version or its commit SHA for reproducible installs.
 
 ## Local development
 
@@ -97,16 +92,6 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 ```
 
-## Dropping the legacy JS bundle
+## Legacy JavaScript releases
 
-The legacy JS implementation is kept on disk during the migration. Once
-Phase 7 confirms parity, run:
-
-```sh
-git rm -r src/*.ts dist/ package.json pnpm-lock.yaml tsconfig.json
-git rm .github/workflows/test.yml          # superseded by rust.yml + rust-self-test.yml
-git rm .github/workflows/deploy.yml        # superseded by release.yml
-git rm .github/workflows/deploy-rc.yml     # superseded by release.yml
-```
-
-…and remove the corresponding entries from `.gitignore`.
+The JavaScript build workflows continue to publish the `v3` and `rc` branches.
