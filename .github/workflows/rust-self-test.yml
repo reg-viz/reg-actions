@@ -94,3 +94,27 @@ jobs:
           name: reg-actions-self-test-report-${{ github.run_attempt }}
           path: __reg__
           if-no-files-found: warn
+
+      - name: Prepare local composite with the built binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .rust-self-test-action
+          ruby -ryaml -e '
+            metadata = YAML.load_file("action.yml")
+            steps = metadata.fetch("runs").fetch("steps")
+            metadata["runs"]["steps"] = steps.drop_while { |step| step["id"] != "compare" }
+            abort "comparison step missing" if metadata["runs"]["steps"].empty?
+            File.write(".rust-self-test-action/action.yml", YAML.dump(metadata))
+          '
+          printf 'REG_ACTIONS_BIN=%s\n' "$GITHUB_WORKSPACE/target/release/reg-actions" >> "$GITHUB_ENV"
+
+      - name: Continue when an artifact name already exists
+        uses: ./.rust-self-test-action
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          image-directory-path: ./images
+          target-hash: ${{ github.event.pull_request.head.sha || github.sha }}
+          artifact-name: ${{ steps.baseline.outputs.artifact-name }}
+          disable-branch: true
+          comment-mode: never

@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::compare::CompareOutput;
 use crate::config::CommentReportFormat;
 use crate::event::Event;
+use crate::helper::{diff_image_path, url_encode};
 
 const MAX_BODY_BYTES: usize = 60 * 1024; // GitHub comment は 64 KiB 上限、6 KiB マージン
 const HARD_MAX: usize = 65536;
@@ -22,22 +23,6 @@ fn badge(r: &CompareOutput) -> &'static str {
     } else {
         "![success](https://img.shields.io/badge/%E2%9C%94%20reg-passed-green)"
     }
-}
-
-fn url_encode(s: &str) -> String {
-    // 軽量な application/x-www-form-urlencoded ではなく URL component encoding。
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{:02X}", b));
-            }
-        }
-    }
-    out
 }
 
 fn base_url(
@@ -58,29 +43,17 @@ fn item_basename(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
-fn item_to_webp(p: &str) -> String {
-    let path = Path::new(p);
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parent = path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if parent.is_empty() {
-        format!("{stem}.webp")
-    } else {
-        format!("{parent}/{stem}.webp")
-    }
-}
-
-fn render_diff_table(base: &str, base_url: &str, fmt: CommentReportFormat) -> String {
+fn render_diff_table(
+    base: &str,
+    diff_name: &str,
+    base_url: &str,
+    fmt: CommentReportFormat,
+) -> String {
     let filename = url_encode(base);
     let actual = format!("{base_url}actual/{filename}?raw=true");
     let expected = format!("{base_url}expected/{filename}?raw=true");
-    let webp = url_encode(&item_to_webp(base));
-    let diff = format!("{base_url}diff/{webp}?raw=true");
+    let diff_name = url_encode(diff_name);
+    let diff = format!("{base_url}diff/{diff_name}?raw=true");
     let table = format!(
         "
 | actual|![Actual]({actual}) |
@@ -116,7 +89,15 @@ fn differences_section(r: &CompareOutput, base_url: &str, fmt: CommentReportForm
     let body = r
         .failed_items
         .iter()
-        .map(|item| render_diff_table(&item_basename(item), base_url, fmt))
+        .map(|item| {
+            let diff_path = diff_image_path(item, &r.diff_items);
+            render_diff_table(
+                &item_basename(item),
+                &item_basename(&diff_path.to_string_lossy()),
+                base_url,
+                fmt,
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     format!("   \n     \n### Differences\n  \n{body}\n  ")
@@ -292,9 +273,48 @@ mod tests {
     }
 
     #[test]
-    fn item_to_webp_strips_extension() {
-        assert_eq!(item_to_webp("a.png"), "a.webp");
-        assert_eq!(item_to_webp("sub/b.jpg"), "sub/b.webp");
+    fn changes_link_to_the_generated_diff_image() {
+        let result = CompareOutput {
+            failed_items: vec!["sub/tall.jpg".into(), "legacy.png".into()],
+            diff_items: vec!["sub/tall.png".into()],
+            ..Default::default()
+        };
+        let body = differences_section(&result, "https://example.test/", CommentReportFormat::Raw);
+        assert!(body.contains("https://example.test/actual/tall.jpg?raw=true"));
+        assert!(body.contains("https://example.test/diff/tall.png?raw=true"));
+        assert!(body.contains("https://example.test/diff/legacy.webp?raw=true"));
+    }
+
+    #[test]
+    fn report_links_to_the_artifact_only_when_upload_succeeded() {
+        let event = serde_json::from_str(r#"{"repository":{"full_name":"owner/repo"}}"#).unwrap();
+        let result = empty_result();
+        let mut input = CreateCommentWithTargetInput {
+            event: &event,
+            run_id: 42,
+            sha: "b23456789",
+            reg_branch: "reg_actions",
+            artifact_name: "reg",
+            target_run_head_sha: "a23456789",
+            result: &result,
+            date: "2026-05-06",
+            custom_report_page: None,
+            disable_branch: true,
+            comment_report_format: CommentReportFormat::Raw,
+            artifact_id: Some(43),
+        };
+
+        let linked = create_comment_with_target(&input);
+        assert!(linked.contains(
+            "ArtifactName: [`reg`](https://github.com/owner/repo/actions/runs/42/artifacts/43)"
+        ));
+        assert!(is_reg_action_comment("reg", &linked));
+
+        input.artifact_id = None;
+        let unlinked = create_comment_with_target(&input);
+        assert!(unlinked.contains("ArtifactName: `reg`"));
+        assert!(!unlinked.contains("/artifacts/"));
+        assert!(is_reg_action_comment("reg", &unlinked));
     }
 
     #[test]

@@ -60,7 +60,7 @@ async fn prepare(state_path: Option<&Path>) -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let sha = std::env::var("GITHUB_SHA").unwrap_or_default();
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let date = time::OffsetDateTime::now_utc().date().to_string();
 
     tracing::info!(run_id, sha = %sha, "starting reg-actions");
 

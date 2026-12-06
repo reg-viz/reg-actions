@@ -1,6 +1,6 @@
 name: "reg-actions"
 author: "bokuweb"
-description: 'A visual regression test tool for github actions (Rust + wasmtime).'
+description: 'A visual regression test tool for github actions (Rust).'
 branding:
   icon: 'aperture'
   color: 'red'
@@ -39,7 +39,7 @@ inputs:
     description: "Custom report page URL."
     required: false
   report-file-path:
-    description: "Path of generated report html. Not included in artifact."
+    description: "Output path for the local HTML report. An existing directory receives report.html."
     required: false
   comment-report-format:
     description: "How to render changed file in comment. `raw` (default) or `summarized`."
@@ -151,6 +151,7 @@ runs:
 
     - name: Upload comparison artifact
       id: upload
+      continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ steps.compare.outputs.artifact-name }}
@@ -164,8 +165,12 @@ runs:
       env:
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         STATE: ${{ steps.compare.outputs.state }}
-        ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        ARTIFACT_ID: ${{ steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id || '' }}
+        UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
       run: |
         set -euo pipefail
         trap 'rm -f -- "$STATE"' EXIT
+        if [[ "$UPLOAD_OUTCOME" == failure ]]; then
+          echo "::warning::Could not upload the comparison artifact. Continuing without an artifact link."
+        fi
         "$REG_ACTIONS_BIN" finish "$STATE" "$ARTIFACT_ID"

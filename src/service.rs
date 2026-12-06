@@ -1,8 +1,8 @@
 //! メインオーケストレーション (`src/service.ts` 移植)。
 
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{self, Read, Seek};
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use crate::event::Event;
 use crate::helper::target_dir;
 use crate::path::workspace;
 use crate::push::{push_images, PushImagesInput};
+use crate::report;
 use crate::run::find_run_and_artifact;
 
 pub struct ServiceInput<'a> {
@@ -32,6 +33,7 @@ pub struct PendingComparison {
     pr_number: u64,
     artifact_name: String,
     outdated_comment_action: OutdatedCommentAction,
+    comment_mode: CommentMode,
     report: PendingReport,
 }
 
@@ -51,7 +53,6 @@ enum PendingReport {
         disable_branch: bool,
         retention_days: u32,
         format: CommentReportFormat,
-        should_post_new: bool,
     },
 }
 
@@ -76,13 +77,20 @@ pub async fn prepare(input: ServiceInput<'_>) -> Result<Option<PendingComparison
         return Ok(None);
     };
 
-    let target = find_run_and_artifact(
+    let target = match find_run_and_artifact(
         event,
         client,
         &config.artifact_name,
         config.target_hash.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(%error, "could not look up baseline artifact");
+            None
+        }
+    };
 
     if let Some(target) = &target {
         tracing::info!(target_run_id = target.run.id, "found target run");
@@ -93,33 +101,27 @@ pub async fn prepare(input: ServiceInput<'_>) -> Result<Option<PendingComparison
 
     let output = compare_images(&config).await?;
     let report = match target {
-        Some(target) => {
-            let should_post_new = match config.comment_mode {
-                CommentMode::Always => true,
-                CommentMode::Changes => has_changes(&output),
-                CommentMode::Never => false,
-            };
-            PendingReport::WithTarget {
-                run_id,
-                sha,
-                date,
-                branch: config.branch,
-                target_sha: target.run.head_sha,
-                output: Box::new(output),
-                custom_report_page: config.custom_report_page,
-                disable_branch: config.disable_branch,
-                retention_days: config.retention_days,
-                format: config.comment_report_format,
-                should_post_new,
+        Some(target) => PendingReport::WithTarget {
+            run_id,
+            sha,
+            date,
+            branch: config.branch,
+            target_sha: target.run.head_sha,
+            output: Box::new(output),
+            custom_report_page: config.custom_report_page,
+            disable_branch: config.disable_branch,
+            retention_days: config.retention_days,
+            format: config.comment_report_format,
+        },
+        None if run_id > 0 && should_post_comment(config.comment_mode, &output) => {
+            PendingReport::WithoutTarget {
+                body: comment::create_comment_without_target(
+                    &config.artifact_name,
+                    config.custom_report_page.as_deref(),
+                    &output,
+                ),
             }
         }
-        None if run_id > 0 => PendingReport::WithoutTarget {
-            body: comment::create_comment_without_target(
-                &config.artifact_name,
-                config.custom_report_page.as_deref(),
-                &output,
-            ),
-        },
         None => return Ok(None),
     };
 
@@ -127,6 +129,7 @@ pub async fn prepare(input: ServiceInput<'_>) -> Result<Option<PendingComparison
         pr_number,
         artifact_name: config.artifact_name,
         outdated_comment_action: config.outdated_comment_action,
+        comment_mode: config.comment_mode,
         report,
     }))
 }
@@ -161,7 +164,6 @@ pub async fn finish(
             disable_branch,
             retention_days,
             format,
-            should_post_new,
         } => {
             if !disable_branch && has_changes(output) {
                 push_images(PushImagesInput {
@@ -173,6 +175,10 @@ pub async fn finish(
                     retention_days: *retention_days,
                 })
                 .await?;
+            }
+
+            if pending.comment_mode == CommentMode::Never {
+                return Ok(());
             }
 
             let body =
@@ -190,7 +196,15 @@ pub async fn finish(
                     comment_report_format: *format,
                     artifact_id,
                 });
-            if let Err(e) = handle_comment(client, pending, &body, output, *should_post_new).await {
+            if let Err(e) = handle_comment(
+                client,
+                pending,
+                &body,
+                output,
+                should_post_comment(pending.comment_mode, output),
+            )
+            .await
+            {
                 tracing::warn!(error = %e, "comment handling failed");
             }
         }
@@ -253,9 +267,10 @@ async fn compare_images(config: &Config) -> Result<CompareOutput> {
         actual: ws.join(ACTUAL_DIR_NAME),
         expected: ws.join(EXPECTED_DIR_NAME),
         diff: ws.join(DIFF_DIR_NAME),
-        report_dir: ws,
+        report_dir: ws.clone(),
     };
     let output = compare::compare(config, paths).await?;
+    report::publish(&ws, &config.report_file_path)?;
     tracing::info!(
         passed = output.passed_items.len(),
         failed = output.failed_items.len(),
@@ -277,42 +292,59 @@ async fn download_expected_images(client: &ApiClient, artifact_id: u64) -> Resul
     };
     tracing::info!(size = bytes.len(), "downloaded zip");
 
-    let cursor = std::io::Cursor::new(bytes.to_vec());
-    let mut zip = match zip::ZipArchive::new(cursor) {
+    let archive = match zip::ZipArchive::new(io::Cursor::new(bytes)) {
         Ok(z) => z,
         Err(e) => {
             tracing::error!(error = %e, "open zip failed");
             return Ok(());
         }
     };
-    let ws = workspace();
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i)?;
-        if file.is_dir() {
+    extract_expected_images(archive, &workspace().join(EXPECTED_DIR_NAME))
+}
+
+fn extract_expected_images(
+    mut archive: zip::ZipArchive<impl Read + Seek>,
+    destination: &Path,
+) -> Result<()> {
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        if !file.is_file() {
             continue;
         }
-        let raw = file.name().to_string();
-        if !raw.starts_with(&format!("{ACTUAL_DIR_NAME}/")) {
+        let Some(path) = file.enclosed_name() else {
+            continue;
+        };
+        let Ok(relative) = path.strip_prefix(ACTUAL_DIR_NAME) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        {
             continue;
         }
-        // パストラバーサル防止 (CodeQL #2 対策と同等)
-        if raw.contains("..") {
-            continue;
-        }
-        let rewritten = raw.replacen(ACTUAL_DIR_NAME, EXPECTED_DIR_NAME, 1);
-        let target = ws.join(&rewritten);
+        let target = destination.join(relative);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).ok();
+            fs::create_dir_all(parent)?;
         }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-        fs::write(&target, &buf).with_context(|| format!("write {}", target.display()))?;
+        let mut out =
+            fs::File::create(&target).with_context(|| format!("create {}", target.display()))?;
+        io::copy(&mut file, &mut out).with_context(|| format!("write {}", target.display()))?;
     }
     Ok(())
 }
 
 fn has_changes(r: &CompareOutput) -> bool {
     !r.failed_items.is_empty() || !r.new_items.is_empty() || !r.deleted_items.is_empty()
+}
+
+fn should_post_comment(mode: CommentMode, output: &CompareOutput) -> bool {
+    match mode {
+        CommentMode::Always => true,
+        CommentMode::Changes => has_changes(output),
+        CommentMode::Never => false,
+    }
 }
 
 async fn minimize_previous(client: &ApiClient, pr: u64, artifact_name: &str) -> Result<()> {
@@ -390,4 +422,34 @@ async fn handle_comment(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn baseline_zip_keeps_nested_screenshot_names() {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("1_actual/nested/report #2..png", b"image".as_slice()),
+            ("0_diff/nested/report #2..png", b"diff".as_slice()),
+        ] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        let zip = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("reg-baseline-{}", std::process::id()));
+        extract_expected_images(zip, &dir).unwrap();
+        assert_eq!(
+            fs::read(dir.join("nested/report #2..png")).unwrap(),
+            b"image"
+        );
+        assert_eq!(fs::read_dir(dir.join("nested")).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

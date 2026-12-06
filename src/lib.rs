@@ -9,6 +9,7 @@ pub mod helper;
 pub mod logger;
 pub mod path;
 pub mod push;
+mod report;
 pub mod repository;
 pub mod run;
 pub mod service;

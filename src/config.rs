@@ -20,7 +20,7 @@ pub enum OutdatedCommentAction {
     Update,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommentMode {
     Always,
     Changes,
