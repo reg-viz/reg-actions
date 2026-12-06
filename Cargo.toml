@@ -11,6 +11,9 @@ repository = "https://github.com/reg-viz/reg-actions"
 name = "reg-actions"
 path = "src/main.rs"
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "time"] }
 serde = { version = "1", features = ["derive"] }

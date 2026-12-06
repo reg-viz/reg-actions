@@ -1,9 +1,4 @@
-//! reg.wasm を wasmtime で走らせる end-to-end テスト。
-//!
-//! - 同一画像 vs 同一画像 → passed_items に 1 件
-//! - 画像 vs (存在しない) → new_items に 1 件
-//!
-//! `vendor/reg.wasm` (リポジトリ同梱) を使う。
+//! End-to-end tests for the native image comparison engine.
 
 use std::fs;
 use std::path::PathBuf;

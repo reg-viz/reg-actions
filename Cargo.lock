@@ -1106,6 +1106,7 @@ dependencies = [
  "async-trait",
  "backon",
  "bytes",
+ "cc",
  "futures",
  "http-body-util",
  "image",
