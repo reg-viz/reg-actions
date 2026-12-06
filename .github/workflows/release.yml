@@ -12,7 +12,7 @@ on:
       - 'vendor/**'
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
     # Moving `rc-rust` release: every push to `develop` rebuilds the
     # binaries and force-updates the `rc-rust` tag + release so users can
     # try the Rust port via `uses: reg-viz/reg-actions@rc-rust` without
@@ -232,11 +232,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          route="repos/$GITHUB_REPOSITORY/git/refs/tags/$MAJOR_TAG"
-          if gh api "$route" >/dev/null 2>&1; then
-            gh api --method PATCH "$route" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          refs="repos/$GITHUB_REPOSITORY/git"
+          # The plural GET endpoint accepts partial matches, e.g. v4.0.0 for v4.
+          if gh api "$refs/ref/tags/$MAJOR_TAG" >/dev/null 2>&1; then
+            gh api --method PATCH "$refs/refs/tags/$MAJOR_TAG" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
           else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            gh api --method POST "$refs/refs" \
               -f ref="refs/tags/$MAJOR_TAG" -f sha="$GITHUB_SHA" >/dev/null
           fi
 
