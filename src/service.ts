@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import cpy from 'cpy';
-import { sync as globSync } from 'glob';
+import { globSync } from 'glob';
 import makeDir from 'make-dir';
 import Zip from 'adm-zip';
 

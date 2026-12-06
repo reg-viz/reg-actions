@@ -80,9 +80,15 @@ const validateTargetHash = (h: string | null) => {
 
 const validateCustomReportPage = (link: string | null) => {
   if (!link) return;
-  if (!/^(?:http(s)?:\/\/)[\w.-]+(?:\.[\w\.-]+)+[\w\-\._~:/?#[\]@!\$&'\(\)\*\+,;=.]+$/.test(link)) {
-    throw new Error(`'custom-report-page' input must be a valid url '${link}'`);
+  if (/^https?:\/\/[^/]/i.test(link) && !/[\s\\]/.test(link)) {
+    try {
+      const url = new URL(link);
+      if (url.hostname && !url.username && !url.password) return;
+    } catch {
+      // Report malformed URLs using the action input error below.
+    }
   }
+  throw new Error(`'custom-report-page' input must be a valid url '${link}'`);
 };
 
 const validateReportFilePath = (path: string | undefined) => {
