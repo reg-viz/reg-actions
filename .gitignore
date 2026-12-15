@@ -4,3 +4,4 @@ lib
 
 # Rust
 /target
+/guest/target

@@ -100,7 +100,6 @@ pub fn run_compare(input: &CompareInput) -> Result<CompareOutput> {
 }
 
 fn requires_png_diff(actual: &Path, expected: &Path) -> Result<bool> {
-    const WEBP_MAX_DIMENSION: u32 = 16_383;
     for entry in fs::read_dir(actual)? {
         let entry = entry?;
         let actual_path = entry.path();
@@ -110,15 +109,12 @@ fn requires_png_diff(actual: &Path, expected: &Path) -> Result<bool> {
             if requires_png_diff(&actual_path, &expected_path)? {
                 return Ok(true);
             }
-        } else if kind.is_file()
-            && expected_path.is_file()
-            && [&actual_path, &expected_path].into_iter().any(|path| {
-                image::image_dimensions(path).is_ok_and(|(width, height)| {
-                    width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION
-                })
-            })
-        {
-            return Ok(true);
+        } else if kind.is_file() && expected_path.is_file() {
+            for path in [&actual_path, &expected_path] {
+                if reg_core::needs_png(&fs::read(path)?)? {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)

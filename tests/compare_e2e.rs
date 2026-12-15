@@ -1,4 +1,4 @@
-//! End-to-end tests for the native image comparison engine.
+//! End-to-end tests for the sandboxed image comparison engine.
 
 use std::fs;
 use std::path::PathBuf;
@@ -90,7 +90,7 @@ fn new_image_with_no_expected_is_new() {
     );
 }
 
-fn compare_tall_fixture(
+fn compare_fixture(
     name: &str,
     actual_png: &[u8],
     expected_png: &[u8],
@@ -122,7 +122,7 @@ fn compare_tall_fixture(
 
 #[test]
 fn tall_document_screenshots_are_compared() {
-    let (result, _, report) = compare_tall_fixture(
+    let (result, _, report) = compare_fixture(
         "tall",
         include_bytes!("fixtures/tall-actual.png"),
         include_bytes!("fixtures/tall-expected.png"),
@@ -137,7 +137,7 @@ fn tall_document_screenshots_are_compared() {
 
 #[test]
 fn changes_taller_than_webp_are_saved_as_png() {
-    let (result, diff, _) = compare_tall_fixture(
+    let (result, diff, _) = compare_fixture(
         "oversized",
         include_bytes!("fixtures/oversized-actual.png"),
         include_bytes!("fixtures/oversized-expected.png"),
@@ -146,4 +146,27 @@ fn changes_taller_than_webp_are_saved_as_png() {
     assert_eq!(result.failed_items, ["tall.png"]);
     assert_eq!(result.diff_items, ["tall.png"]);
     assert!(diff.join("tall.png").is_file());
+}
+
+#[test]
+fn normal_changes_are_saved_as_webp() {
+    let (result, diff, _) = compare_fixture(
+        "webp",
+        include_bytes!("../images/sample.png"),
+        include_bytes!("../logo.png"),
+    );
+    assert_eq!(result.diff_items, ["tall.webp"]);
+    let bytes = fs::read(diff.join("tall.webp")).unwrap();
+    assert_eq!(&bytes[8..12], b"WEBP");
+}
+
+#[test]
+fn malformed_input_fails_without_a_diff() {
+    let (result, _, _) = compare_fixture(
+        "invalid",
+        b"invalid",
+        include_bytes!("../images/sample.png"),
+    );
+    assert_eq!(result.failed_items, ["tall.png"]);
+    assert!(result.diff_items.is_empty());
 }

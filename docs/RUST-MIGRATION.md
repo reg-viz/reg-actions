@@ -8,8 +8,26 @@ dependency versions recorded in `Cargo.lock`. The [vendored source and report
 assets](../vendor/reg-cli/README.md) keep the comparison and report
 implementations available at build time.
 
-Native comparison handles images whose decoded size exceeded the previous
-Wasm guest memory limit. WebP supports up to 16,383 pixels per side. When a
+The host keeps file I/O, parallel scheduling and reporting. A fresh Wasmtime
+instance checks each image's dimensions and another compares each unequal
+pair. All imported functions trap. The guest receives only bytes and numeric
+options, with no access to the filesystem, network, environment or stdio.
+The module is compiled once per process. Each instance has 2 GiB of linear
+memory and a fuel budget (1 billion for dimensions, 500 billion per pair).
+Fuel limits execution work, not elapsed time. These limits do not cover host
+I/O, artifact handling or total process memory. No native decoder fallback
+is used. A comparison error counts as a failed image.
+
+The host embeds [guest/image.wasm](../guest/image.wasm). Rebuild it after
+changing the guest sources or lockfile with Rust 1.100.1 and WASI SDK 25.0:
+
+```sh
+rustup target add wasm32-wasip1
+WASI_SDK_PATH=/absolute/path/to/wasi-sdk sh guest/build.sh
+cargo test --locked
+```
+
+WebP supports up to 16,383 pixels per side. When a
 matched image pair exceeds that limit, the action uses PNG for the diff
 images in that run. Other runs use WebP.
 

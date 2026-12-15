@@ -2,9 +2,11 @@ mod dir;
 mod report;
 pub mod tracing_layer;
 
-use image_diff_rs::{DiffOption, DiffOutput, EncodeFormat, ImageDiffError};
+mod sandbox;
 use rayon::{prelude::*, ThreadPoolBuilder};
 use report::create_reports;
+pub use sandbox::needs_png;
+use sandbox::DiffOutput;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -23,8 +25,6 @@ pub use url::*;
 pub enum CompareError {
     #[error("file io error, {0}")]
     File(#[from] std::io::Error),
-    #[error("image diff error, {0}")]
-    ImageDiff(#[from] ImageDiffError),
     #[error("unknown error")]
     Unknown,
 }
@@ -170,15 +170,6 @@ pub enum DiffImageFormat {
     #[default]
     Webp,
     Png,
-}
-
-impl From<DiffImageFormat> for EncodeFormat {
-    fn from(f: DiffImageFormat) -> Self {
-        match f {
-            DiffImageFormat::Webp => EncodeFormat::Webp,
-            DiffImageFormat::Png => EncodeFormat::Png,
-        }
-    }
 }
 
 impl DiffImageFormat {
@@ -337,17 +328,7 @@ pub fn run(
                             actual_size = img1.len(),
                             expected_size = img2.len()
                         ).entered();
-                        match image_diff_rs::diff(
-                            img1,
-                            img2,
-                            &DiffOption {
-                                threshold: options.matching_threshold,
-                                include_anti_alias: Some(!options.enable_antialias.unwrap_or_default()),
-                                encode_format: options
-                                    .diff_image_format
-                                    .map(EncodeFormat::from),
-                            },
-                        ) {
+                        match sandbox::diff(&img1, &img2, &options) {
                             Ok(r) => r,
                             Err(e) => {
                                 eprintln!(

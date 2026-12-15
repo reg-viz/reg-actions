@@ -1,0 +1,16 @@
+[package]
+name = "image-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+image-diff-rs = { git = "https://github.com/bokuweb/image-diff-rs.git", tag = "0.1.1" }
+image = { version = "0.25", default-features = false }
+
+[profile.release]
+strip = true
+lto = true
