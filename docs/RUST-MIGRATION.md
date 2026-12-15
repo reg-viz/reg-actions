@@ -8,18 +8,26 @@ dependency versions recorded in `Cargo.lock`. The [vendored source and report
 assets](../vendor/reg-cli/README.md) keep the comparison and report
 implementations available at build time.
 
-The host keeps file I/O, parallel scheduling and reporting. A fresh Wasmtime
-instance checks each image's dimensions and another compares each unequal
-pair. All imported functions trap. The guest receives only bytes and numeric
-options, with no access to the filesystem, network, environment or stdio.
-The module is compiled once per process. Each instance has 2 GiB of linear
-memory and a fuel budget (1 billion for dimensions, 500 billion per pair).
-Fuel limits execution work, not elapsed time. These limits do not cover host
-I/O, artifact handling or total process memory. No native decoder fallback
-is used. A comparison error counts as a failed image.
+The host embeds [guest/reg.wasm](../guest/reg.wasm). Each comparison runs
+the complete reg_core pipeline in a new Wasmtime store. The WASI Preview 1
+guest enumerates images, checks dimensions, compares pairs, writes diffs
+and generates JSON and HTML. It processes one pair at a time and writes
+each diff before decoding the next pair.
 
-The host embeds [guest/image.wasm](../guest/image.wasm). Rebuild it after
-changing the guest sources or lockfile with Rust 1.100.1 and WASI SDK 25.0:
+The host grants read-only access to the two staged input directories and
+read-write access to the diff directory and a temporary report directory.
+It passes comparison options as JSON and captures stderr in a bounded buffer.
+The guest inherits no environment variables, GitHub credentials or network
+access. GitHub requests, artifact staging and publishing the portable report
+remain host operations.
+
+Each run has a 2 GiB linear memory limit and 500 trillion Wasmtime fuel
+units. Fuel bounds execution work, not elapsed time. These limits do not
+cover host I/O or total process memory. A trap aborts the comparison.
+Ordinary image decode errors count as failed images.
+
+Rebuild the embedded module after changes to the guest, its lockfile or
+vendored reg_core with Rust 1.100.1 and WASI SDK 25.0:
 
 ```sh
 rustup target add wasm32-wasip1

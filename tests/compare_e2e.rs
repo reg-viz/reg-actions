@@ -40,7 +40,6 @@ fn same_image_against_itself_is_passed() {
         threshold_rate: 0.0,
         matching_threshold: 0.0,
         enable_antialias: false,
-        concurrency: 2,
     };
 
     let result = run_compare(&input).expect("run_compare succeeds");
@@ -75,7 +74,6 @@ fn new_image_with_no_expected_is_new() {
         threshold_rate: 0.0,
         matching_threshold: 0.0,
         enable_antialias: false,
-        concurrency: 2,
     };
 
     let result = run_compare(&input).expect("run_compare succeeds");
@@ -114,7 +112,6 @@ fn compare_fixture(
         threshold_rate: 0.06,
         matching_threshold: 0.5,
         enable_antialias: true,
-        concurrency: 2,
     })
     .expect("tall screenshots can be compared");
     (result, diff, report)
@@ -169,4 +166,45 @@ fn malformed_input_fails_without_a_diff() {
     );
     assert_eq!(result.failed_items, ["tall.png"]);
     assert!(result.diff_items.is_empty());
+}
+
+#[test]
+fn guest_walks_nested_inputs_and_streams_multiple_diffs() {
+    let root = tempfile::tempdir().unwrap();
+    let input = CompareInput {
+        actual_dir: root.path().join("1_actual"),
+        expected_dir: root.path().join("2_expected"),
+        diff_dir: root.path().join("0_diff"),
+        json: root.path().join("reg.json"),
+        report: root.path().join("report.html"),
+        url_prefix: String::new(),
+        threshold_pixel: None,
+        threshold_rate: 0.0,
+        matching_threshold: 0.0,
+        enable_antialias: false,
+    };
+    for (dir, file) in [
+        (&input.actual_dir, "images/sample.png"),
+        (&input.expected_dir, "logo.png"),
+    ] {
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        for name in ["a.png", "nested/b.png"] {
+            fs::copy(fixture_dir().join(file), dir.join(name)).unwrap();
+        }
+    }
+    fs::copy(
+        fixture_dir().join("logo.png"),
+        input.expected_dir.join("deleted.png"),
+    )
+    .unwrap();
+    let result = run_compare(&input).unwrap();
+    assert_eq!(result.deleted_items, ["deleted.png"]);
+    assert_eq!(result.failed_items, ["a.png", "nested/b.png"]);
+    assert_eq!(result.diff_items, ["a.webp", "nested/b.webp"]);
+    for name in result.diff_items {
+        assert!(input.diff_dir.join(name).is_file());
+    }
+    assert!(fs::read_to_string(input.report)
+        .unwrap()
+        .contains("nested/b.webp"));
 }

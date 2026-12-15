@@ -1,8 +1,7 @@
 use crate::config::Config;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct CompareInput {
@@ -16,7 +15,6 @@ pub struct CompareInput {
     pub threshold_rate: f64,
     pub matching_threshold: f64,
     pub enable_antialias: bool,
-    pub concurrency: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,61 +61,12 @@ impl CompareInput {
             threshold_rate: config.threshold_rate,
             matching_threshold: config.matching_threshold,
             enable_antialias: config.enable_antialias,
-            concurrency: 2,
         }
     }
 }
 
 pub fn run_compare(input: &CompareInput) -> Result<CompareOutput> {
-    let format = if requires_png_diff(&input.actual_dir, &input.expected_dir)? {
-        reg_core::DiffImageFormat::Png
-    } else {
-        reg_core::DiffImageFormat::Webp
-    };
-    let result = reg_core::run(
-        &input.actual_dir,
-        &input.expected_dir,
-        &input.diff_dir,
-        reg_core::Options {
-            report: Some(&input.report),
-            json: Some(&input.json),
-            url_prefix: if input.url_prefix.is_empty() {
-                None
-            } else {
-                Some(url::Url::parse(&input.url_prefix)?)
-            },
-            matching_threshold: Some(input.matching_threshold as f32),
-            threshold_rate: Some(input.threshold_rate as f32),
-            threshold_pixel: input.threshold_pixel,
-            concurrency: Some(input.concurrency as usize),
-            enable_antialias: Some(input.enable_antialias),
-            diff_image_format: Some(format),
-            ..Default::default()
-        },
-    )
-    .context("compare images with reg_core")?;
-    serde_json::from_value(serde_json::to_value(result)?).context("build comparison output")
-}
-
-fn requires_png_diff(actual: &Path, expected: &Path) -> Result<bool> {
-    for entry in fs::read_dir(actual)? {
-        let entry = entry?;
-        let actual_path = entry.path();
-        let expected_path = expected.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() && expected_path.is_dir() {
-            if requires_png_diff(&actual_path, &expected_path)? {
-                return Ok(true);
-            }
-        } else if kind.is_file() && expected_path.is_file() {
-            for path in [&actual_path, &expected_path] {
-                if reg_core::needs_png(&fs::read(path)?)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
+    crate::sandbox::run(input)
 }
 
 /// 互換性チェック用: 既存 reg.json を読んで CompareOutput にデコードする。
