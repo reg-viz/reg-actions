@@ -2,8 +2,7 @@
 
 The Rust comparison engine and report template come from reg-cli
 `0.19.0-rc0`, commit `a5caf30d8e6ae1d9daf69d5eadf4cb6ccceddaa3`.
-The local WASI port replaces Rayon with sequential iteration and writes each
-diff immediately. The entire crate is compiled into the embedded guest.
+The WASI threads port uses a bounded Rayon pool and writes diffs in batches. The entire crate is compiled into the embedded guest.
 This copy omits the upstream benchmark and its development dependencies.
 
 The bundled report JavaScript and CSS are the reg-cli-report-ui `v0.5.0`

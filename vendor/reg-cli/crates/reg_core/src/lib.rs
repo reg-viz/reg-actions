@@ -258,9 +258,7 @@ pub fn run(
         .cloned()
         .collect();
 
-    // WASI Preview 1 has no worker threads. Write each diff before
-    // decoding the next pair to keep peak memory independent of diff count.
-    let result = targets.iter().map(|path| {
+    let compare_pair = |path: &PathBuf| {
         let _image_guard = info_span!("diff_single_image", image = %path.display()).entered();
         let actual_path = actual_dir.join(path);
         let expected_path = expected_dir.join(path);
@@ -346,6 +344,32 @@ pub fn run(
         emit_progress(kind, &path.display().to_string());
 
         (path.clone(), ImageOutcome::Ok(res))
+    };
+
+    // Limit the number of resident diff buffers to one batch.
+    let width = options
+        .concurrency
+        .unwrap_or(1)
+        .clamp(1, 2)
+        .min(targets.len().max(1));
+    let pool = if width > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .map_err(|e| std::io::Error::other(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let result = targets.chunks(width).flat_map(|batch| {
+        match &pool {
+            // Assign exactly one pair to each worker in a full batch.
+            Some(pool) if batch.len() == width => {
+                pool.broadcast(|ctx| compare_pair(&batch[ctx.index()]))
+            }
+            _ => batch.iter().map(&compare_pair).collect(),
+        }
     });
 
     let mut differences = BTreeSet::new();

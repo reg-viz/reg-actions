@@ -9,10 +9,23 @@ assets](../vendor/reg-cli/README.md) keep the comparison and report
 implementations available at build time.
 
 The host embeds [guest/reg.wasm](../guest/reg.wasm). Each comparison runs
-the complete reg_core pipeline in a new Wasmtime store. The WASI Preview 1
+the complete reg_core pipeline with fresh shared memory. The WASI Preview 1
 guest enumerates images, checks dimensions, compares pairs, writes diffs
-and generates JSON and HTML. It processes one pair at a time and writes
-each diff before decoding the next pair.
+and generates JSON and HTML. For two or more matched pairs the guest
+uses two Rayon workers. Each worker processes one pair per full batch.
+The coordinator writes the diffs before starting the next batch. Runs
+that require PNG fallback use sequential comparison to conserve memory.
+
+The host implements WASI thread-spawn with two worker slots. Each worker
+has its own Wasmtime store and WASI context with the same directory
+mappings. Workers share the module's linear memory and cannot spawn more
+threads. The coordinator transfers a third of the run's fuel to each worker.
+The Action CLI exits on a trap because other guest threads may be blocked
+waiting for the failed worker.
+
+Wasmtime 51 classifies shared memory as [Tier 2](https://docs.wasmtime.dev/stability-tiers.html#tier-2).
+The runtime does not promise security backports for this feature. Review
+the runtime version when updating the embedded guest.
 
 The host grants read-only access to the two staged input directories and
 read-write access to the diff directory and a temporary report directory.
@@ -30,7 +43,7 @@ Rebuild the embedded module after changes to the guest, its lockfile or
 vendored reg_core with Rust 1.100.1 and WASI SDK 25.0:
 
 ```sh
-rustup target add wasm32-wasip1
+rustup target add wasm32-wasip1-threads
 WASI_SDK_PATH=/absolute/path/to/wasi-sdk sh guest/build.sh
 cargo test --locked
 ```

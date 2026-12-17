@@ -24,7 +24,11 @@ fn main() -> Result<()> {
             matching_threshold: Some(input.matching_threshold as f32),
             threshold_rate: Some(input.threshold_rate as f32),
             threshold_pixel: input.threshold_pixel,
-            concurrency: Some(1),
+            concurrency: Some(if format == reg_core::DiffImageFormat::Png {
+                1
+            } else {
+                2
+            }),
             enable_antialias: Some(input.enable_antialias),
             diff_image_format: Some(format),
             ..Default::default()
