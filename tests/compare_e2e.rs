@@ -1,4 +1,4 @@
-//! End-to-end tests for the native image comparison engine.
+//! End-to-end tests for the sandboxed image comparison engine.
 
 use std::fs;
 use std::path::PathBuf;
@@ -40,7 +40,6 @@ fn same_image_against_itself_is_passed() {
         threshold_rate: 0.0,
         matching_threshold: 0.0,
         enable_antialias: false,
-        concurrency: 2,
     };
 
     let result = run_compare(&input).expect("run_compare succeeds");
@@ -75,7 +74,6 @@ fn new_image_with_no_expected_is_new() {
         threshold_rate: 0.0,
         matching_threshold: 0.0,
         enable_antialias: false,
-        concurrency: 2,
     };
 
     let result = run_compare(&input).expect("run_compare succeeds");
@@ -90,7 +88,7 @@ fn new_image_with_no_expected_is_new() {
     );
 }
 
-fn compare_tall_fixture(
+fn compare_fixture(
     name: &str,
     actual_png: &[u8],
     expected_png: &[u8],
@@ -114,7 +112,6 @@ fn compare_tall_fixture(
         threshold_rate: 0.06,
         matching_threshold: 0.5,
         enable_antialias: true,
-        concurrency: 2,
     })
     .expect("tall screenshots can be compared");
     (result, diff, report)
@@ -122,7 +119,7 @@ fn compare_tall_fixture(
 
 #[test]
 fn tall_document_screenshots_are_compared() {
-    let (result, _, report) = compare_tall_fixture(
+    let (result, _, report) = compare_fixture(
         "tall",
         include_bytes!("fixtures/tall-actual.png"),
         include_bytes!("fixtures/tall-expected.png"),
@@ -137,7 +134,7 @@ fn tall_document_screenshots_are_compared() {
 
 #[test]
 fn changes_taller_than_webp_are_saved_as_png() {
-    let (result, diff, _) = compare_tall_fixture(
+    let (result, diff, _) = compare_fixture(
         "oversized",
         include_bytes!("fixtures/oversized-actual.png"),
         include_bytes!("fixtures/oversized-expected.png"),
@@ -146,4 +143,68 @@ fn changes_taller_than_webp_are_saved_as_png() {
     assert_eq!(result.failed_items, ["tall.png"]);
     assert_eq!(result.diff_items, ["tall.png"]);
     assert!(diff.join("tall.png").is_file());
+}
+
+#[test]
+fn normal_changes_are_saved_as_webp() {
+    let (result, diff, _) = compare_fixture(
+        "webp",
+        include_bytes!("../images/sample.png"),
+        include_bytes!("../logo.png"),
+    );
+    assert_eq!(result.diff_items, ["tall.webp"]);
+    let bytes = fs::read(diff.join("tall.webp")).unwrap();
+    assert_eq!(&bytes[8..12], b"WEBP");
+}
+
+#[test]
+fn malformed_input_fails_without_a_diff() {
+    let (result, _, _) = compare_fixture(
+        "invalid",
+        b"invalid",
+        include_bytes!("../images/sample.png"),
+    );
+    assert_eq!(result.failed_items, ["tall.png"]);
+    assert!(result.diff_items.is_empty());
+}
+
+#[test]
+fn guest_walks_nested_inputs_and_streams_multiple_diffs() {
+    let root = tempfile::tempdir().unwrap();
+    let input = CompareInput {
+        actual_dir: root.path().join("1_actual"),
+        expected_dir: root.path().join("2_expected"),
+        diff_dir: root.path().join("0_diff"),
+        json: root.path().join("reg.json"),
+        report: root.path().join("report.html"),
+        url_prefix: String::new(),
+        threshold_pixel: None,
+        threshold_rate: 0.0,
+        matching_threshold: 0.0,
+        enable_antialias: false,
+    };
+    for (dir, file) in [
+        (&input.actual_dir, "images/sample.png"),
+        (&input.expected_dir, "logo.png"),
+    ] {
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        for name in ["a.png", "nested/b.png"] {
+            fs::copy(fixture_dir().join(file), dir.join(name)).unwrap();
+        }
+    }
+    fs::copy(
+        fixture_dir().join("logo.png"),
+        input.expected_dir.join("deleted.png"),
+    )
+    .unwrap();
+    let result = run_compare(&input).unwrap();
+    assert_eq!(result.deleted_items, ["deleted.png"]);
+    assert_eq!(result.failed_items, ["a.png", "nested/b.png"]);
+    assert_eq!(result.diff_items, ["a.webp", "nested/b.webp"]);
+    for name in result.diff_items {
+        assert!(input.diff_dir.join(name).is_file());
+    }
+    assert!(fs::read_to_string(input.report)
+        .unwrap()
+        .contains("nested/b.webp"));
 }

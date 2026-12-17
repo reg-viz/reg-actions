@@ -3,7 +3,7 @@ mod report;
 pub mod tracing_layer;
 
 use image_diff_rs::{DiffOption, DiffOutput, EncodeFormat, ImageDiffError};
-use rayon::{prelude::*, ThreadPoolBuilder};
+
 use report::create_reports;
 use std::{
     collections::BTreeSet,
@@ -31,8 +31,8 @@ pub enum CompareError {
 
 static SUPPORTED_EXTENTIONS: [&str; 7] = ["tiff", "jpeg", "jpg", "gif", "png", "bmp", "webp"];
 
-/// Per-file outcome of the parallel diff loop. We never propagate
-/// per-image errors out of the rayon closure — instead each failure is
+/// Per-file outcome of the diff loop. We never propagate
+/// per-image errors out of the comparison closure — instead each failure is
 /// logged to stderr, fired as a `compare-event` of kind "fail", and
 /// folded into the `failedItems` bucket downstream. This matches classic
 /// reg-cli's tolerance (it forks per image, so a single corrupt PNG
@@ -119,8 +119,8 @@ fn is_supported_extension(path: &Path) -> bool {
     false
 }
 
-#[derive(Debug)]
-pub(crate) struct DetectedImages {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct DetectedImages {
     pub(crate) expected: BTreeSet<PathBuf>,
     pub(crate) actual: BTreeSet<PathBuf>,
     pub(crate) deleted: BTreeSet<PathBuf>,
@@ -227,11 +227,6 @@ pub fn run(
     let actual_dir = actual_dir.as_ref();
     let expected_dir = expected_dir.as_ref();
     let diff_dir = diff_dir.as_ref();
-    let json_path = options.json.unwrap_or_else(|| Path::new(DEFAULT_JSON_PATH));
-    let report = options
-        .report
-        .unwrap_or_else(|| Path::new(DEFAULT_REPORT_PATH));
-
     info!(
         actual_dir = %actual_dir.display(),
         expected_dir = %expected_dir.display(),
@@ -252,155 +247,138 @@ pub fn run(
         emit_progress("delete", &p.display().to_string());
     }
 
-    let targets: Vec<PathBuf> = detected
-        .actual
-        .intersection(&detected.expected)
-        .cloned()
-        .collect();
+    let results = compare_pairs(
+        actual_dir,
+        expected_dir,
+        diff_dir,
+        &options,
+        &detected.targets(),
+    )?;
+    finish(
+        actual_dir,
+        expected_dir,
+        diff_dir,
+        options,
+        detected,
+        results,
+    )
+}
 
-    // Match classic reg-cli (src/index.js:77): for small image sets the
-    // rayon thread-pool spin-up + cross-thread span dance costs more than
-    // any parallelism buys. Force single-threaded until we cross the
-    // classic's 20-image threshold.
-    let concurrency = if targets.len() < 20 {
-        1
-    } else {
-        options.concurrency.unwrap_or(4)
-    };
-    info!(
-        target_count = targets.len(),
-        concurrency, "Starting parallel image diff"
-    );
+impl DetectedImages {
+    pub fn targets(&self) -> Vec<PathBuf> {
+        self.actual.intersection(&self.expected).cloned().collect()
+    }
+}
 
-    let pool = {
-        let _pool_span = info_span!("build_thread_pool", num_threads = concurrency).entered();
-        ThreadPoolBuilder::new()
-            .num_threads(concurrency)
-            .build()
-            .unwrap()
-    };
+#[derive(Default)]
+pub struct Results {
+    pub passed: BTreeSet<PathBuf>,
+    pub failed: BTreeSet<PathBuf>,
+    pub differences: BTreeSet<PathBuf>,
+}
 
-    let result = {
-        let diff_span = info_span!("parallel_image_diff", target_count = targets.len());
-        let _diff_guard = diff_span.enter();
+pub fn compare_pairs(
+    actual_dir: &Path,
+    expected_dir: &Path,
+    diff_dir: &Path,
+    options: &Options<'_>,
+    targets: &[PathBuf],
+) -> Result<Results, CompareError> {
+    // WASI Preview 1 has no worker threads. Write each diff before
+    // decoding the next pair to keep peak memory independent of diff count.
+    let result = targets.iter().map(|path| {
+        let _image_guard = info_span!("diff_single_image", image = %path.display()).entered();
+        let actual_path = actual_dir.join(path);
+        let expected_path = expected_dir.join(path);
 
-        // Capture the parent span to propagate to rayon threads
-        let parent_span = diff_span.clone();
+        // Per-file failure policy: read OR decode errors are
+        // logged to stderr, classified as "fail" via a live
+        // compare-event, and counted into `failedItems`. We
+        // never propagate them up — one corrupt PNG must not
+        // abort a 1000-image batch (parity with classic
+        // reg-cli, which forks-per-image and tolerates child
+        // crashes individually).
+        let img1 = match std::fs::read(&actual_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[reg-cli] failed to read actual {}: {}",
+                    actual_path.display(),
+                    e
+                );
+                emit_progress("fail", &path.display().to_string());
+                return (path.clone(), ImageOutcome::Failed);
+            }
+        };
+        let img2 = match std::fs::read(&expected_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "[reg-cli] failed to read expected {}: {}",
+                    expected_path.display(),
+                    e
+                );
+                emit_progress("fail", &path.display().to_string());
+                return (path.clone(), ImageOutcome::Failed);
+            }
+        };
 
-        pool.install(|| {
-            // Note: There may be ~20-30ms delay here due to rayon thread scheduling overhead
-            // This is especially noticeable in WASI environments
-            targets
-                .par_iter()
-                .map(|path| {
-                    // Explicitly set parent span for cross-thread context propagation
-                    let image_span = info_span!(parent: parent_span.clone(), "diff_single_image", image = %path.display());
-                    let _image_guard = image_span.enter();
+        let res = {
+            let _calc_span = info_span!(
+                "calculate_diff",
+                actual_size = img1.len(),
+                expected_size = img2.len()
+            )
+            .entered();
+            match image_diff_rs::diff(
+                img1,
+                img2,
+                &DiffOption {
+                    threshold: options.matching_threshold,
+                    include_anti_alias: Some(!options.enable_antialias.unwrap_or_default()),
+                    encode_format: options.diff_image_format.map(EncodeFormat::from),
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[reg-cli] failed to diff {}: {}", path.display(), e);
+                    emit_progress("fail", &path.display().to_string());
+                    return (path.clone(), ImageOutcome::Failed);
+                }
+            }
+        };
 
-                    let actual_path = actual_dir.join(path);
-                    let expected_path = expected_dir.join(path);
+        let kind = match &res {
+            DiffOutput::Eq => "pass",
+            DiffOutput::NotEq {
+                diff_count,
+                width,
+                height,
+                ..
+            } => {
+                if is_passed(
+                    *width,
+                    *height,
+                    *diff_count as u64,
+                    options.threshold_pixel,
+                    options.threshold_rate,
+                ) {
+                    "pass"
+                } else {
+                    "fail"
+                }
+            }
+        };
+        emit_progress(kind, &path.display().to_string());
 
-                    // Per-file failure policy: read OR decode errors are
-                    // logged to stderr, classified as "fail" via a live
-                    // compare-event, and counted into `failedItems`. We
-                    // never propagate them up — one corrupt PNG must not
-                    // abort a 1000-image batch (parity with classic
-                    // reg-cli, which forks-per-image and tolerates child
-                    // crashes individually).
-                    let img1 = match std::fs::read(&actual_path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            eprintln!(
-                                "[reg-cli] failed to read actual {}: {}",
-                                actual_path.display(),
-                                e
-                            );
-                            emit_progress("fail", &path.display().to_string());
-                            return (path.clone(), ImageOutcome::Failed);
-                        }
-                    };
-                    let img2 = match std::fs::read(&expected_path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            eprintln!(
-                                "[reg-cli] failed to read expected {}: {}",
-                                expected_path.display(),
-                                e
-                            );
-                            emit_progress("fail", &path.display().to_string());
-                            return (path.clone(), ImageOutcome::Failed);
-                        }
-                    };
-
-                    let res = {
-                        let _calc_span = info_span!(parent: image_span.clone(), "calculate_diff",
-                            actual_size = img1.len(),
-                            expected_size = img2.len()
-                        ).entered();
-                        match image_diff_rs::diff(
-                            img1,
-                            img2,
-                            &DiffOption {
-                                threshold: options.matching_threshold,
-                                include_anti_alias: Some(!options.enable_antialias.unwrap_or_default()),
-                                encode_format: options
-                                    .diff_image_format
-                                    .map(EncodeFormat::from),
-                            },
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                eprintln!(
-                                    "[reg-cli] failed to diff {}: {}",
-                                    path.display(),
-                                    e
-                                );
-                                emit_progress("fail", &path.display().to_string());
-                                return (path.clone(), ImageOutcome::Failed);
-                            }
-                        }
-                    };
-
-                    // Fire the live pass/fail event as early as we can —
-                    // right after the pixel-diff completes, before the
-                    // caller-thread serialises through `collect`. Classify
-                    // here (not in the post-collect loop) so consumers see
-                    // progress while other rayon threads are still working
-                    // on remaining images.
-                    let kind = match &res {
-                        DiffOutput::Eq => "pass",
-                        DiffOutput::NotEq {
-                            diff_count,
-                            width,
-                            height,
-                            ..
-                        } => {
-                            if is_passed(
-                                *width,
-                                *height,
-                                *diff_count as u64,
-                                options.threshold_pixel,
-                                options.threshold_rate,
-                            ) {
-                                "pass"
-                            } else {
-                                "fail"
-                            }
-                        }
-                    };
-                    emit_progress(kind, &path.display().to_string());
-
-                    (path.clone(), ImageOutcome::Ok(res))
-                })
-                .collect::<Vec<(PathBuf, ImageOutcome)>>()
-        })
-    };
+        (path.clone(), ImageOutcome::Ok(res))
+    });
 
     let mut differences = BTreeSet::new();
     let mut passed = BTreeSet::new();
     let mut failed = BTreeSet::new();
 
-    for (image_name, item) in result.iter() {
+    for (image_name, item) in result {
         match item {
             ImageOutcome::Failed => {
                 // Per-file read/decode failure: count as failed but
@@ -417,9 +395,9 @@ pub fn run(
                 height,
             }) => {
                 if is_passed(
-                    width.clone(),
-                    height.clone(),
-                    diff_count.clone() as u64,
+                    width,
+                    height,
+                    diff_count as u64,
                     options.threshold_pixel,
                     options.threshold_rate,
                 ) {
@@ -449,6 +427,31 @@ pub fn run(
             }
         }
     }
+
+    Ok(Results {
+        passed,
+        failed,
+        differences,
+    })
+}
+
+pub fn finish(
+    actual_dir: &Path,
+    expected_dir: &Path,
+    diff_dir: &Path,
+    options: Options<'_>,
+    detected: DetectedImages,
+    results: Results,
+) -> Result<JsonReport, CompareError> {
+    let Results {
+        passed,
+        failed,
+        differences,
+    } = results;
+    let json_path = options.json.unwrap_or_else(|| Path::new(DEFAULT_JSON_PATH));
+    let report = options
+        .report
+        .unwrap_or_else(|| Path::new(DEFAULT_REPORT_PATH));
 
     let report = {
         let _report_span = info_span!("create_reports").entered();
@@ -667,19 +670,12 @@ fn walk_images(root: &Path) -> BTreeSet<PathBuf> {
 }
 
 #[instrument(fields(expected_dir = %expected_dir.as_ref().display(), actual_dir = %actual_dir.as_ref().display()))]
-pub(crate) fn find_images(
-    expected_dir: impl AsRef<Path>,
-    actual_dir: impl AsRef<Path>,
-) -> DetectedImages {
+pub fn find_images(expected_dir: impl AsRef<Path>, actual_dir: impl AsRef<Path>) -> DetectedImages {
     let expected_dir = expected_dir.as_ref();
     let actual_dir = actual_dir.as_ref();
 
-    // The two walks are independent IO; do them concurrently. `rayon::join`
-    // uses the global pool — if reg-cli's per-run pool isn't installed yet
-    // (we're outside `pool.install`), this falls back to the global pool's
-    // workers, which is fine for two tasks.
-    let (expected, actual): (BTreeSet<PathBuf>, BTreeSet<PathBuf>) =
-        rayon::join(|| walk_images(expected_dir), || walk_images(actual_dir));
+    let expected = walk_images(expected_dir);
+    let actual = walk_images(actual_dir);
 
     let deleted: BTreeSet<PathBuf> = expected.difference(&actual).cloned().collect();
     let new: BTreeSet<PathBuf> = actual.difference(&expected).cloned().collect();

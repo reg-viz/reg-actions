@@ -74,3 +74,6 @@ jobs:
         run: cargo install --locked cargo-audit --version 0.22.1
       - name: cargo audit
         run: cargo audit
+      - name: Audit image guest dependencies
+        working-directory: guest
+        run: cargo audit

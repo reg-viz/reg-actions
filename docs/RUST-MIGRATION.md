@@ -8,8 +8,43 @@ dependency versions recorded in `Cargo.lock`. The [vendored source and report
 assets](../vendor/reg-cli/README.md) keep the comparison and report
 implementations available at build time.
 
-Native comparison handles images whose decoded size exceeded the previous
-Wasm guest memory limit. WebP supports up to 16,383 pixels per side. When a
+The host embeds [guest/reg.wasm](../guest/reg.wasm), a single-threaded
+WASI Preview 1 module. Wasmtime caches the compiled code. Each invocation
+gets its own store, linear memory, WASI context and bounded stderr buffer.
+Guests inherit no environment variables, credentials or network access.
+
+1. The planning instance enumerates both read-only image directories and
+   checks the dimensions of matched pairs. It either completes the run
+   itself or writes a sorted image inventory to a temporary directory.
+2. For parallel runs the Rust host runs two independent instances on two
+   host threads. They take alternating entries from the same read-only
+   inventory. Each has read-only access to the inputs and writes diffs
+   and a status byte per pair to its own private temporary directory.
+3. After both workers succeed, a fresh instance reads their output and
+   the inventory, validates the status lists, copies diffs in the sandbox,
+   and generates JSON and HTML. The host publishes the portable report.
+   Temporary storage must accommodate an extra copy of the diffs.
+
+The guest compares pairs sequentially when there are fewer than two
+matches, diff names collide, PNG fallback is needed or a pair's expanded
+canvas exceeds 33,554,432 pixels. The pixel cutoff is a scheduling heuristic.
+The serial path, planner and merger can each use 2 GiB of linear memory.
+Concurrent workers have 1 GiB each. The run starts with 500 trillion fuel
+units. The workers and merger each get one third of the planner's remaining
+fuel. These limits cover guest execution and linear memory. Host I/O,
+total process memory and elapsed time are outside those limits. A trap
+fails the run. Ordinary image decode errors count as failed images.
+
+Rebuild the embedded module after changes to the guest, its lockfile or
+vendored reg_core with Rust 1.100.1 and WASI SDK 25.0:
+
+```sh
+rustup target add wasm32-wasip1
+WASI_SDK_PATH=/absolute/path/to/wasi-sdk sh guest/build.sh
+cargo test --locked
+```
+
+WebP supports up to 16,383 pixels per side. When a
 matched image pair exceeds that limit, the action uses PNG for the diff
 images in that run. Other runs use WebP.
 

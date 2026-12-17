@@ -58,7 +58,19 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      # setup-rust-toolchain installs Bash via Homebrew on macOS. Intel
+      # runners build it from source, which adds a fragile download step.
+      - name: Install Rust with rustup on Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-D warnings" >> "$GITHUB_ENV"
+
       - name: Install Rust
+        if: matrix.target != 'x86_64-apple-darwin'
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           toolchain: stable
