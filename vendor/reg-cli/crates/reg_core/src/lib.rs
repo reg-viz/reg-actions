@@ -119,8 +119,8 @@ fn is_supported_extension(path: &Path) -> bool {
     false
 }
 
-#[derive(Debug)]
-pub(crate) struct DetectedImages {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct DetectedImages {
     pub(crate) expected: BTreeSet<PathBuf>,
     pub(crate) actual: BTreeSet<PathBuf>,
     pub(crate) deleted: BTreeSet<PathBuf>,
@@ -227,11 +227,6 @@ pub fn run(
     let actual_dir = actual_dir.as_ref();
     let expected_dir = expected_dir.as_ref();
     let diff_dir = diff_dir.as_ref();
-    let json_path = options.json.unwrap_or_else(|| Path::new(DEFAULT_JSON_PATH));
-    let report = options
-        .report
-        .unwrap_or_else(|| Path::new(DEFAULT_REPORT_PATH));
-
     info!(
         actual_dir = %actual_dir.display(),
         expected_dir = %expected_dir.display(),
@@ -252,13 +247,46 @@ pub fn run(
         emit_progress("delete", &p.display().to_string());
     }
 
-    let targets: Vec<PathBuf> = detected
-        .actual
-        .intersection(&detected.expected)
-        .cloned()
-        .collect();
+    let results = compare_pairs(
+        actual_dir,
+        expected_dir,
+        diff_dir,
+        &options,
+        &detected.targets(),
+    )?;
+    finish(
+        actual_dir,
+        expected_dir,
+        diff_dir,
+        options,
+        detected,
+        results,
+    )
+}
 
-    let compare_pair = |path: &PathBuf| {
+impl DetectedImages {
+    pub fn targets(&self) -> Vec<PathBuf> {
+        self.actual.intersection(&self.expected).cloned().collect()
+    }
+}
+
+#[derive(Default)]
+pub struct Results {
+    pub passed: BTreeSet<PathBuf>,
+    pub failed: BTreeSet<PathBuf>,
+    pub differences: BTreeSet<PathBuf>,
+}
+
+pub fn compare_pairs(
+    actual_dir: &Path,
+    expected_dir: &Path,
+    diff_dir: &Path,
+    options: &Options<'_>,
+    targets: &[PathBuf],
+) -> Result<Results, CompareError> {
+    // WASI Preview 1 has no worker threads. Write each diff before
+    // decoding the next pair to keep peak memory independent of diff count.
+    let result = targets.iter().map(|path| {
         let _image_guard = info_span!("diff_single_image", image = %path.display()).entered();
         let actual_path = actual_dir.join(path);
         let expected_path = expected_dir.join(path);
@@ -344,32 +372,6 @@ pub fn run(
         emit_progress(kind, &path.display().to_string());
 
         (path.clone(), ImageOutcome::Ok(res))
-    };
-
-    // Limit the number of resident diff buffers to one batch.
-    let width = options
-        .concurrency
-        .unwrap_or(1)
-        .clamp(1, 2)
-        .min(targets.len().max(1));
-    let pool = if width > 1 {
-        Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(width)
-                .build()
-                .map_err(|e| std::io::Error::other(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let result = targets.chunks(width).flat_map(|batch| {
-        match &pool {
-            // Assign exactly one pair to each worker in a full batch.
-            Some(pool) if batch.len() == width => {
-                pool.broadcast(|ctx| compare_pair(&batch[ctx.index()]))
-            }
-            _ => batch.iter().map(&compare_pair).collect(),
-        }
     });
 
     let mut differences = BTreeSet::new();
@@ -425,6 +427,31 @@ pub fn run(
             }
         }
     }
+
+    Ok(Results {
+        passed,
+        failed,
+        differences,
+    })
+}
+
+pub fn finish(
+    actual_dir: &Path,
+    expected_dir: &Path,
+    diff_dir: &Path,
+    options: Options<'_>,
+    detected: DetectedImages,
+    results: Results,
+) -> Result<JsonReport, CompareError> {
+    let Results {
+        passed,
+        failed,
+        differences,
+    } = results;
+    let json_path = options.json.unwrap_or_else(|| Path::new(DEFAULT_JSON_PATH));
+    let report = options
+        .report
+        .unwrap_or_else(|| Path::new(DEFAULT_REPORT_PATH));
 
     let report = {
         let _report_span = info_span!("create_reports").entered();
@@ -643,10 +670,7 @@ fn walk_images(root: &Path) -> BTreeSet<PathBuf> {
 }
 
 #[instrument(fields(expected_dir = %expected_dir.as_ref().display(), actual_dir = %actual_dir.as_ref().display()))]
-pub(crate) fn find_images(
-    expected_dir: impl AsRef<Path>,
-    actual_dir: impl AsRef<Path>,
-) -> DetectedImages {
+pub fn find_images(expected_dir: impl AsRef<Path>, actual_dir: impl AsRef<Path>) -> DetectedImages {
     let expected_dir = expected_dir.as_ref();
     let actual_dir = actual_dir.as_ref();
 

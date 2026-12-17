@@ -8,42 +8,38 @@ dependency versions recorded in `Cargo.lock`. The [vendored source and report
 assets](../vendor/reg-cli/README.md) keep the comparison and report
 implementations available at build time.
 
-The host embeds [guest/reg.wasm](../guest/reg.wasm). Each comparison runs
-the complete reg_core pipeline with fresh shared memory. The WASI Preview 1
-guest enumerates images, checks dimensions, compares pairs, writes diffs
-and generates JSON and HTML. For two or more matched pairs the guest
-uses two Rayon workers. Each worker processes one pair per full batch.
-The coordinator writes the diffs before starting the next batch. Runs
-that require PNG fallback use sequential comparison to conserve memory.
+The host embeds [guest/reg.wasm](../guest/reg.wasm), a single-threaded
+WASI Preview 1 module. Wasmtime caches the compiled code. Each invocation
+gets its own store, linear memory, WASI context and bounded stderr buffer.
+Guests inherit no environment variables, credentials or network access.
 
-The host implements WASI thread-spawn with two worker slots. Each worker
-has its own Wasmtime store and WASI context with the same directory
-mappings. Workers share the module's linear memory and cannot spawn more
-threads. The coordinator transfers a third of the run's fuel to each worker.
-The Action CLI exits on a trap because other guest threads may be blocked
-waiting for the failed worker.
+1. The planning instance enumerates both read-only image directories and
+   checks the dimensions of matched pairs. It either completes the run
+   itself or writes a sorted image inventory to a temporary directory.
+2. For parallel runs the Rust host runs two independent instances on two
+   host threads. They take alternating entries from the same read-only
+   inventory. Each has read-only access to the inputs and writes diffs
+   and a status byte per pair to its own private temporary directory.
+3. After both workers succeed, a fresh instance reads their output and
+   the inventory, validates the status lists, copies diffs in the sandbox,
+   and generates JSON and HTML. The host publishes the portable report.
+   Temporary storage must accommodate an extra copy of the diffs.
 
-Wasmtime 51 classifies shared memory as [Tier 2](https://docs.wasmtime.dev/stability-tiers.html#tier-2).
-The runtime does not promise security backports for this feature. Review
-the runtime version when updating the embedded guest.
-
-The host grants read-only access to the two staged input directories and
-read-write access to the diff directory and a temporary report directory.
-It passes comparison options as JSON and captures stderr in a bounded buffer.
-The guest inherits no environment variables, GitHub credentials or network
-access. GitHub requests, artifact staging and publishing the portable report
-remain host operations.
-
-Each run has a 2 GiB linear memory limit and 500 trillion Wasmtime fuel
-units. Fuel bounds execution work, not elapsed time. These limits do not
-cover host I/O or total process memory. A trap aborts the comparison.
-Ordinary image decode errors count as failed images.
+The guest compares pairs sequentially when there are fewer than two
+matches, diff names collide, PNG fallback is needed or a pair's expanded
+canvas exceeds 33,554,432 pixels. The pixel cutoff is a scheduling heuristic.
+The serial path, planner and merger can each use 2 GiB of linear memory.
+Concurrent workers have 1 GiB each. The run starts with 500 trillion fuel
+units. The workers and merger each get one third of the planner's remaining
+fuel. These limits cover guest execution and linear memory. Host I/O,
+total process memory and elapsed time are outside those limits. A trap
+fails the run. Ordinary image decode errors count as failed images.
 
 Rebuild the embedded module after changes to the guest, its lockfile or
 vendored reg_core with Rust 1.100.1 and WASI SDK 25.0:
 
 ```sh
-rustup target add wasm32-wasip1-threads
+rustup target add wasm32-wasip1
 WASI_SDK_PATH=/absolute/path/to/wasi-sdk sh guest/build.sh
 cargo test --locked
 ```

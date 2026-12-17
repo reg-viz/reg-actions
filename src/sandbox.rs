@@ -1,8 +1,10 @@
 use crate::compare::{read_reg_json, CompareInput, CompareOutput};
 use anyhow::{Context, Result};
 use once_cell::sync::OnceCell;
-use std::{fs, sync::mpsc, thread};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Module, SharedMemory, Store};
+use std::fs;
+use wasmtime::{
+    Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 use wasmtime_wasi::{
     p1::{self, WasiP1Ctx},
     p2::pipe::MemoryOutputPipe,
@@ -12,125 +14,67 @@ use wasmtime_wasi::{
 #[path = "../guest/src/options.rs"]
 mod options;
 
-const WORKERS: usize = 2;
-const FUEL: u64 = 500_000_000_000_000;
-
 struct State {
     wasi: WasiP1Ctx,
-    // Only the coordinator gets worker slots. Child stores cannot spawn.
-    workers: Vec<WasiP1Ctx>,
-    pre: Option<InstancePre<State>>,
-    done: mpsc::Sender<Result<usize>>,
+    limits: StoreLimits,
 }
 
-static MODULE: OnceCell<Module> = OnceCell::new();
+static PRE: OnceCell<InstancePre<State>> = OnceCell::new();
 
-fn compile() -> Result<Module> {
+fn compile() -> Result<InstancePre<State>> {
     let mut config = Config::new();
-    config
-        .consume_fuel(true)
-        .wasm_threads(true)
-        .shared_memory(true);
+    config.consume_fuel(true);
     if cfg!(debug_assertions) {
         config.cranelift_opt_level(wasmtime::OptLevel::None);
     }
     let engine = Engine::new(&config)?;
-    Ok(Module::new(&engine, include_bytes!("../guest/reg.wasm"))?)
-}
-
-fn spawn_worker(mut caller: Caller<'_, State>, arg: i32) -> wasmtime::Result<i32> {
-    if caller.data().workers.is_empty() {
-        return Ok(-1);
-    }
-    // Transfer fuel from the coordinator so spawning cannot increase the budget.
-    let fuel = FUEL / (WORKERS as u64 + 1);
-    let Some(remaining) = caller.get_fuel()?.checked_sub(fuel) else {
-        return Ok(-1);
-    };
-    caller.set_fuel(remaining)?;
-    let state = caller.data_mut();
-    let Some(wasi) = state.workers.pop() else {
-        return Ok(-1);
-    };
-    let id = (WORKERS - state.workers.len()) as i32;
-    let pre = state.pre.as_ref().unwrap().clone();
-    let done = state.done.clone();
-    thread::Builder::new()
-        .name(format!("reg-worker-{id}"))
-        .spawn(move || {
-            let result = (|| -> Result<usize> {
-                let state = State {
-                    wasi,
-                    workers: vec![],
-                    pre: None,
-                    done: done.clone(),
-                };
-                let mut store = Store::new(pre.module().engine(), state);
-                store.set_fuel(fuel)?;
-                let instance = pre.instantiate(&mut store)?;
-                instance
-                    .get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")?
-                    .call(&mut store, (id, arg))?;
-                Ok(0)
-            })();
-            let _ = done.send(result.context("WASI worker failed"));
-        })?;
-    Ok(id)
-}
-
-fn execute(wasi: WasiP1Ctx, workers: Vec<WasiP1Ctx>) -> Result<usize> {
-    let module = MODULE.get_or_try_init(compile)?;
-    let engine = module.engine();
-    let (done, events) = mpsc::channel();
-    let mut store = Store::new(
-        engine,
-        State {
-            wasi,
-            workers,
-            pre: None,
-            done: done.clone(),
-        },
-    );
-    let ty = module
-        .imports()
-        .find(|i| i.module() == "env" && i.name() == "memory")
-        .map(|i| i.ty())
-        .context("missing shared memory")?;
-    let ty = ty.memory().context("invalid memory import")?;
-    anyhow::ensure!(
-        ty.is_shared() && ty.maximum() == Some(32768),
-        "expected 2 GiB shared memory limit"
-    );
-    let memory = SharedMemory::new(engine, ty.clone())?;
-    let mut linker = Linker::new(engine);
+    let module = Module::new(&engine, include_bytes!("../guest/reg.wasm"))?;
+    let mut linker = Linker::new(&engine);
     p1::add_to_linker_sync(&mut linker, |s: &mut State| &mut s.wasi)?;
-    linker.define(&store, "env", "memory", memory)?;
-    linker.func_wrap("wasi", "thread-spawn", spawn_worker)?;
-    let pre = linker.instantiate_pre(module)?;
-    store.data_mut().pre = Some(pre.clone());
-    store.set_fuel(FUEL)?;
-    // A trapped worker cannot notify Rayon's sleeping coordinator. Listen
-    // for any trap independently of the guest's own synchronization.
-    thread::Builder::new()
-        .name("reg-coordinator".into())
-        .spawn(move || {
-            let result = (|| -> Result<usize> {
-                let instance = pre.instantiate(&mut store)?;
-                instance
-                    .get_typed_func::<(), ()>(&mut store, "_start")?
-                    .call(&mut store, ())?;
-                Ok(1 + WORKERS - store.data().workers.len())
-            })();
-            let _ = done.send(result);
+    Ok(linker.instantiate_pre(&module)?)
+}
+
+const MEMORY: usize = 2 << 30;
+const FUEL: u64 = 500_000_000_000_000;
+
+// Only compiled code is cached. Each call creates a private memory, WASI
+// descriptor table, stderr buffer and fuel budget.
+fn execute(
+    mut builder: WasiCtxBuilder,
+    options: &str,
+    phase: &str,
+    memory: usize,
+    fuel: u64,
+) -> Result<u64> {
+    let pre = PRE.get_or_try_init(compile)?;
+    let stderr = MemoryOutputPipe::new(1024 * 1024);
+    let wasi = builder
+        .arg("reg")
+        .arg(options)
+        .arg(phase)
+        .stderr(stderr.clone())
+        .build_p1();
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(memory)
+        .memories(1)
+        .build();
+    let mut store = Store::new(pre.module().engine(), State { wasi, limits });
+    store.limiter(|s| &mut s.limits);
+    store.set_fuel(fuel)?;
+    let instance = pre.instantiate(&mut store)?;
+    instance
+        .get_typed_func::<(), ()>(&mut store, "_start")?
+        .call(&mut store, ())
+        .map_err(anyhow::Error::from)
+        .with_context(|| {
+            format!(
+                "WASM {phase} failed: {}",
+                String::from_utf8_lossy(&stderr.contents())
+                    .as_ref()
+                    .escape_default()
+            )
         })?;
-    let mut expected = 0;
-    for finished in 1..=WORKERS + 1 {
-        expected += events.recv()??;
-        if finished == expected {
-            return Ok(finished - 1);
-        }
-    }
-    anyhow::bail!("missing comparison coordinator")
+    Ok(store.get_fuel()?)
 }
 
 pub fn run(input: &CompareInput) -> Result<CompareOutput> {
@@ -149,29 +93,58 @@ fn run_counted(input: &CompareInput) -> Result<(CompareOutput, usize)> {
     // Never mount the report parent: it also contains the staged input directories.
     let reports = tempfile::tempdir()?;
     fs::create_dir_all(&input.diff_dir)?;
-    let stderr = MemoryOutputPipe::new(1024 * 1024);
-    let context = || -> Result<WasiP1Ctx> {
-        Ok(WasiCtxBuilder::new()
-            .arg("reg")
-            .arg(serde_json::to_string(&options)?)
-            .stderr(stderr.clone())
+    let options = serde_json::to_string(&options)?;
+    let plan = tempfile::tempdir()?;
+    let inputs = |builder: &mut WasiCtxBuilder| -> Result<()> {
+        builder
             .preopened_dir(&input.actual_dir, "/1_actual", FsPerms::ReadOnly)?
-            .preopened_dir(&input.expected_dir, "/2_expected", FsPerms::ReadOnly)?
-            .preopened_dir(&input.diff_dir, "/0_diff", FsPerms::ReadWrite)?
-            .preopened_dir(reports.path(), "/report", FsPerms::ReadWrite)?
-            .build_p1())
+            .preopened_dir(&input.expected_dir, "/2_expected", FsPerms::ReadOnly)?;
+        Ok(())
     };
-    let workers = (0..WORKERS)
-        .map(|_| context())
-        .collect::<Result<Vec<_>>>()?;
-    let count = execute(context()?, workers).with_context(|| {
-        format!(
-            "WASM comparison failed: {}",
-            String::from_utf8_lossy(&stderr.contents())
-                .as_ref()
-                .escape_default()
-        )
-    })?;
+    let outputs = |builder: &mut WasiCtxBuilder| -> Result<()> {
+        builder
+            .preopened_dir(&input.diff_dir, "/0_diff", FsPerms::ReadWrite)?
+            .preopened_dir(reports.path(), "/report", FsPerms::ReadWrite)?;
+        Ok(())
+    };
+    let mut planner = WasiCtxBuilder::new();
+    inputs(&mut planner)?;
+    outputs(&mut planner)?;
+    planner.preopened_dir(plan.path(), "/plan", FsPerms::ReadWrite)?;
+    let remaining = execute(planner, &options, "plan", MEMORY, FUEL)?;
+    let mut count = 0;
+    if plan.path().join("images.json").try_exists()? {
+        let left = tempfile::tempdir()?;
+        let right = tempfile::tempdir()?;
+        let worker = |name: &str, dir: &tempfile::TempDir| {
+            let mut ctx = WasiCtxBuilder::new();
+            inputs(&mut ctx)?;
+            ctx.preopened_dir(plan.path(), "/plan", FsPerms::ReadOnly)?
+                .preopened_dir(dir.path(), "/work", FsPerms::ReadWrite)?;
+            execute(ctx, &options, name, MEMORY / 2, remaining / 3)
+        };
+        // The caller is already on Tokio's blocking pool. Join the other
+        // worker even on error, before removing either temporary directory.
+        std::thread::scope(|scope| -> Result<()> {
+            let handle = std::thread::Builder::new()
+                .name("reg-left".into())
+                .spawn_scoped(scope, || worker("left", &left))?;
+            let second = worker("right", &right);
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("comparison worker panicked"))??;
+            second?;
+            Ok(())
+        })?;
+        count = 2;
+        let mut merge = WasiCtxBuilder::new();
+        outputs(&mut merge)?;
+        merge
+            .preopened_dir(plan.path(), "/plan", FsPerms::ReadOnly)?
+            .preopened_dir(left.path(), "/left", FsPerms::ReadOnly)?
+            .preopened_dir(right.path(), "/right", FsPerms::ReadOnly)?;
+        execute(merge, &options, "merge", MEMORY, remaining / 3)?;
+    }
     tracing::info!(workers = count, "WASI comparison completed");
     let json = reports.path().join("reg.json");
     let html = reports.path().join("report.html");
@@ -196,7 +169,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_workers_complete_multiple_batches_and_oversized_runs_stay_serial() -> Result<()> {
+    fn guest_uses_private_memory_and_only_preview_one_imports() -> Result<()> {
+        let module = PRE.get_or_try_init(compile)?.module();
+        assert!(module
+            .imports()
+            .all(|i| i.module() == "wasi_snapshot_preview1"));
+        let memory = module.get_export("memory").context("missing memory")?;
+        assert!(!memory.memory().context("expected memory")?.is_shared());
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_workers_merge_odd_pairs_and_oversized_runs_stay_serial() -> Result<()> {
         let root = tempfile::tempdir()?;
         let input = CompareInput {
             actual_dir: root.path().join("actual"),
@@ -220,9 +204,16 @@ mod tests {
                 include_bytes!("../images/sample.png"),
             )?;
         }
+        fs::write(input.actual_dir.join("1.png"), b"bad png")?;
+        fs::copy(
+            input.actual_dir.join("2.png"),
+            input.expected_dir.join("2.png"),
+        )?;
         let (parallel, count) = run_counted(&input)?;
         assert_eq!(count, 2);
-        assert_eq!(parallel.diff_items.len(), 5);
+        assert_eq!(parallel.passed_items, ["2.png"]);
+        assert_eq!(parallel.failed_items, ["0.png", "1.png", "3.png", "4.png"]);
+        assert_eq!(parallel.diff_items, ["0.webp", "3.webp", "4.webp"]);
         for dir in [&input.actual_dir, &input.expected_dir] {
             fs::write(
                 dir.join("large.png"),
@@ -232,7 +223,7 @@ mod tests {
         let (serial, count) = run_counted(&input)?;
         assert_eq!(count, 0);
         assert_eq!(parallel.failed_items, serial.failed_items);
-        assert_eq!(serial.passed_items, ["large.png"]);
+        assert_eq!(serial.passed_items, ["2.png", "large.png"]);
         Ok(())
     }
 }
